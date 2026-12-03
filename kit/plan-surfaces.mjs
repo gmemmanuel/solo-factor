@@ -58,11 +58,6 @@ export function builderOf(body) {
   return match ? (match[1].toLowerCase() === 'ui' ? 'ui' : 'fullstack') : null;
 }
 
-/** Whether an independent plan review has been recorded in the plan. */
-export function planReviewed(body) {
-  return /^## Plan review\b/m.test(body);
-}
-
 export function checkPlan(file, root) {
   if (!existsSync(file)) return { ok: false, message: `${file}: file not found` };
   const name = path.basename(file);

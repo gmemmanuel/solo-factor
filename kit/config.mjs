@@ -10,19 +10,13 @@ export const CONFIG_FILE = 'factory.config.json';
 
 export const DEFAULTS = {
   baseBranch: 'main',
-  // Repo-relative, absolute, or ~-prefixed (plans may live in another repository).
-  plansDir: 'docs/plans',
-  // What a ticket key looks like in branch names, plan names and commit subjects.
+  // The planning repository: tickets, plans and decisions live there, outside
+  // the product's history. Repo-relative, absolute, or ~-prefixed.
+  planning: { repo: '', tickets: 'Tickets' },
+  // What a ticket key looks like in branch names and commit subjects.
   keyPattern: '[A-Za-z][A-Za-z0-9]*-[0-9]+',
   ci: { check: 'ci', minutes: 60 },
   merge: { method: 'squash', turnMinutes: 30, waitMinutes: 240 },
-  tracker: {
-    kind: 'none', // 'linear' | 'none'
-    url: '', // link template with {key}
-    team: '', // Linear team key, such as APP
-    openStates: [], // Linear state names the schedule covers; empty means every started or unstarted state
-    labels: { smallBug: 'Small bug', planWritten: 'Plan written', planReviewed: 'Plan reviewed', later: 'Later' },
-  },
   lanes: { max: 4 },
   // Things only one branch may use at a time, by name: a dev deploy slot, a device, a staging database.
   turns: { minutes: 45, waitMinutes: 90 },
@@ -74,9 +68,20 @@ export function loadConfig(root = repoRoot()) {
   return merge(structuredClone(DEFAULTS), parsed);
 }
 
-export function plansDir(root, config) {
-  const dir = config.plansDir.startsWith('~') ? path.join(os.homedir(), config.plansDir.slice(1)) : config.plansDir;
-  return path.isAbsolute(dir) ? dir : path.join(root, dir);
+function expand(root, dir) {
+  const home = dir.startsWith('~') ? path.join(os.homedir(), dir.slice(1)) : dir;
+  return path.isAbsolute(home) ? home : path.join(root, home);
+}
+
+/** The planning repository's root. Relative paths are read from the main checkout, so every worktree agrees. */
+export function planningRepo(root, config) {
+  if (!config.planning?.repo) throw new Error(`No planning repository is set. Add "planning": { "repo": "../<name>-planning" } to ${CONFIG_FILE}.`);
+  return expand(mainCheckout(root), config.planning.repo);
+}
+
+/** Where tickets live: one folder per ticket, holding ticket.md and, once planned, plan.md. */
+export function ticketsDir(root, config) {
+  return path.join(planningRepo(root, config), config.planning.tickets || 'Tickets');
 }
 
 export function keyRegex(config, flags = 'i') {

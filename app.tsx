@@ -20,7 +20,10 @@ import {
 import type { ComposerDraftSnapshot, PluginFileOpenerProps, PluginNavPanelProps, PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 import type { FactoryState, rpcContract } from "./server";
 import type { Attachment, Config, InboxEntry, Item, Role } from "./src/factory/model";
-import { RUN_SETTINGS_FILE, RUN_TERMINAL_TITLE, parseRunCommand } from "./src/factory/runScript";
+import { prFromReport } from "./src/factory/pr";
+import { RUN_SETTINGS_FILE, RUN_TERMINAL_TITLE, parsePreRun, parseRunCommand, preRunPrefix } from "./src/factory/runScript";
+import { BacklogBoard, DoneView, useTicketPanel, useTickets } from "./src/app/tickets";
+import { NewTicketPanel } from "./src/app/newTicket";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -118,16 +121,29 @@ async function runInWorkspace(sdk: Sdk, navigate: Navigate, threadId: string): P
     .catch(() => null);
   const command = file === null ? null : parseRunCommand(file.contentEncoding === "utf8" ? file.content : fromBase64(file.content));
   if (command === null) throw new Error(`This project has no Run command. Add one to ${RUN_SETTINGS_FILE}.`);
+  // The project's main checkout may name a step to run first (pre_run).
+  let prefix = "";
+  try {
+    const project = (await sdk.projects.get({ projectId: thread.projectId })) as { sources?: { isDefault?: boolean; path?: string; hostId?: string }[] };
+    const main = project.sources?.find((source) => source.isDefault === true);
+    if (main?.path !== undefined && main.hostId !== undefined && main.path !== environment.path) {
+      const mainFile = await sdk.files.read({ hostId: main.hostId, rootPath: main.path, path: `${main.path}/${RUN_SETTINGS_FILE}` }).catch(() => null);
+      const preRun = mainFile === null ? null : parsePreRun(mainFile.contentEncoding === "utf8" ? mainFile.content : fromBase64(mainFile.content));
+      if (preRun !== null) prefix = preRunPrefix(main.path, preRun);
+    }
+  } catch {
+    prefix = "";
+  }
   // One Run at a time across the whole project, not just this workspace: the
   // phone opens whichever app the dev server serves, and two servers fight
-  // over it (founder, 25 Nov 2026).
+  // over it (founder).
   const projectThreads = await sdk.threads.list({ projectId: thread.projectId, includeHidden: true });
   const scanned = [...new Set([threadId, ...projectThreads.map((other) => other.id), ...runs.map((session) => session.threadId)])];
   const stale = await runningRuns(sdk, scanned);
   await Promise.all(stale.map((session) => sdk.terminals.close({ terminalId: session.id, mode: "force" }).catch(() => undefined)));
   await recheckRuns(scanned);
   const terminal = await sdk.terminals.create({ scope: { kind: "thread", threadId }, cols: 120, rows: 32, title: RUN_TERMINAL_TITLE, start: { mode: "shell" } });
-  await sdk.terminals.input({ terminalId: terminal.id, dataBase64: toBase64(`${command}\n`) });
+  await sdk.terminals.input({ terminalId: terminal.id, dataBase64: toBase64(`${prefix}${command}\n`) });
   await recheckRuns([threadId]);
   const shown = await navigate.experimental_openTerminal({ terminalId: terminal.id }).catch(() => false);
   if (!shown) navigate.toThread(threadId);
@@ -590,7 +606,7 @@ const KIND_LABEL: Record<InboxEntry["kind"], string> = {
 /**
  * The founder does two kinds of thing, so the inbox has two columns:
  * decisions, and founder QA (trying work before or after it is released, and
- * anything else only they can do by hand). Work that stopped or failed asks them
+ * anything else only they can do by hand). Work that stalled can still ask them
  * what to do next, which is a decision.
  */
 const COLUMNS: { id: string; title: string; empty: string; kinds: InboxEntry["kind"][] }[] = [
@@ -693,7 +709,7 @@ function InboxTile({ entry, ticket, title, active, onOpen }: { entry: InboxEntry
 /** Everything about one entry: the full text, the reply box and every action. Fills the inbox panel below its header. */
 /**
  * The before/after renders a check carries, above its steps: they look at them
- * before they test, and sometimes instead (founder, 25 Nov 2026). A click opens
+ * before they test, and sometimes instead (founder). A click opens
  * one full size.
  */
 function CheckScreenshots({ entry, rpc }: { entry: InboxEntry; rpc: Rpc }) {
@@ -730,7 +746,7 @@ function CheckScreenshots({ entry, rpc }: { entry: InboxEntry; rpc: Rpc }) {
   }, [entry.id, entry.kind, entry.projectId, rpc, sdk]);
   if (shots.length === 0) return null;
   // A small preview here; a click opens the full image in bb's file preview
-  // beside the inbox, where they can zoom (founder, 25 Nov 2026).
+  // beside the inbox, where they can zoom (founder).
   const open = (shot: Shot) => {
     const shown =
       shot.hostId !== null && shot.hostPath !== null
@@ -761,6 +777,13 @@ function CheckScreenshots({ entry, rpc }: { entry: InboxEntry; rpc: Rpc }) {
 
 function InboxCard({ entry, rpc, run }: { entry: InboxEntry; rpc: Rpc; run: (work: Promise<unknown>) => void }) {
   const [confirmShip, setConfirmShip] = useState(false);
+  const [untested, setUntested] = useState<string | null>(null);
+  // The question replaces the ship button and scrolls into view: below the
+  // fold on their phone they never saw it appear.
+  const untestedRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (untested !== null) untestedRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [untested]);
   const navigate = useBbNavigate();
   const sdk = useSdk();
   const running = useRunsBeside(entry.threadId);
@@ -930,7 +953,7 @@ function InboxCard({ entry, rpc, run }: { entry: InboxEntry; rpc: Rpc; run: (wor
         <Button type="button" size="sm" variant="ghost" className="h-10 text-muted-foreground sm:h-8" data-testid="inbox-dismiss" onClick={() => run(rpc.call("dismiss", { entryId: entry.id }))}>
           Dismiss
         </Button>
-        {entry.kind === "check" ? (
+        {entry.kind === "check" && untested === null ? (
           // Shipping takes two presses, so a stray click cannot release anything.
           <Button
             type="button"
@@ -939,13 +962,29 @@ function InboxCard({ entry, rpc, run }: { entry: InboxEntry; rpc: Rpc; run: (wor
             className="ml-auto h-10 sm:h-8"
             data-testid="inbox-approve"
             onClick={() => {
-              if (confirmShip) run(rpc.call("approve", { entryId: entry.id }));
-              else setConfirmShip(true);
+              if (!confirmShip) return setConfirmShip(true);
+              run(
+                rpc.call("approve", { entryId: entry.id }).then((result) => {
+                  if (result !== null && typeof result === "object" && "needsConfirm" in result) setUntested(String(result.needsConfirm));
+                }),
+              );
             }}
             onBlur={() => setConfirmShip(false)}
           >
             {confirmShip ? "Press again to ship" : "Approve and ship"}
           </Button>
+        ) : null}
+        {entry.kind === "check" && untested !== null ? (
+          // They seem not to have tried it: one plain question, and their explicit choice .
+          <div ref={untestedRef} className="flex w-full flex-wrap items-center justify-end gap-2 rounded-md border border-border p-2 text-sm" data-testid="inbox-untested">
+            <p className="w-full">{untested} Approve without trying it?</p>
+            <Button type="button" size="sm" variant="outline" className="h-10 sm:h-8" onClick={() => { setUntested(null); setConfirmShip(false); }}>
+              Not yet
+            </Button>
+            <Button type="button" size="sm" variant="destructive" className="h-10 sm:h-8" data-testid="inbox-approve-untested" onClick={() => run(rpc.call("approve", { entryId: entry.id, untested: true }))}>
+              Approve without trying it
+            </Button>
+          </div>
         ) : null}
         {entry.kind === "failed" ? (
           <Button type="button" size="sm" variant="outline" className="ml-auto" onClick={() => run(rpc.call("retry", { entryId: entry.id }))}>
@@ -996,6 +1035,15 @@ const STATUS_STYLE: Record<Item["status"], string> = {
   archived: "text-muted-foreground",
   cancelled: "text-muted-foreground",
 };
+/** Why a ticket is not moving, in words they can act on; its own line on the card (cut off in the header). */
+const STATUS_REASON: Partial<Record<Item["status"], string>> = {
+  "with-owner": "Paused while its issue owner sorts something out. Open thread to see what.",
+  "with-planner": "Paused while its plan reviewer answers the builder. Open thread to see what.",
+  triage: "Paused while its issue owner works out what went wrong. Open thread to see what.",
+  returned: "Sent back to its planner. Open thread to see why.",
+  stalled: "Its agent stopped without reporting. Open thread to see where it got to.",
+  failed: "Its agent hit an error. Open thread to see it.",
+};
 const STATUS_LABEL: Record<Item["status"], string> = {
   queued: "Queued",
   running: "Running",
@@ -1011,7 +1059,7 @@ const STATUS_LABEL: Record<Item["status"], string> = {
   cancelled: "Cancelled",
 };
 
-function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false, draggable = false, onShowNote }: { item: Item; config: Config; rpc: Rpc; run: (work: Promise<unknown>) => void; canMoveUp?: boolean; canMoveDown?: boolean; draggable?: boolean; onShowNote?: (item: Item) => void }) {
+function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false, draggable = false, onShowNote, onOpenTicket }: { item: Item; config: Config; rpc: Rpc; run: (work: Promise<unknown>) => void; canMoveUp?: boolean; canMoveDown?: boolean; draggable?: boolean; onShowNote?: (item: Item) => void; onOpenTicket?: (key: string) => void }) {
   const navigate = useBbNavigate();
   const [dropTarget, setDropTarget] = useState(false);
   const stages = config.pipelines[item.pipeline] ?? [];
@@ -1020,11 +1068,11 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
   const waiting = item.status === "queued";
   const forFounder = item.status === "needs-founder";
   // A ticket held before ship for the founder's check is in its own stage.
-  const shown = item.status === "done" ? "Merged" : forFounder && item.founderCheck !== null && !item.founderCheck.approved ? "Founder QA" : stageLabel;
-  const note =
-    waiting && item.waitingOn.length > 0
-      ? `Waiting on ${item.waitingOn.join(", ")}`
-      : item.status === "running" || waiting || item.status === "done" || forFounder ? "" : STATUS_LABEL[item.status];
+  // "Merged" only when the finishing report named a pull request .
+  const shown = item.status === "done" ? ((item.pr ?? prFromReport(item.lastSummary)) !== null ? "Merged" : "Finished, not merged") : forFounder && item.founderCheck !== null && !item.founderCheck.approved ? "Founder QA" : stageLabel;
+  const note = item.status === "running" || waiting || item.status === "done" || forFounder ? "" : STATUS_LABEL[item.status];
+  // What it waits for gets its own line: in the header it was cut off ("Waiting on…").
+  const waitingFor = waiting && item.waitingOn.length > 0 ? item.waitingOn : [];
   // The founder talks to a ticket through its issue owner, so that is the
   // thread a ticket opens. Before it has one: the thread working on it now.
   const threadId =
@@ -1034,9 +1082,16 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
     stages.map((id) => item.threads[id]).filter((id) => id !== undefined).at(-1);
   return (
     <div
-      className={cn("space-y-1 rounded-md border border-border bg-card p-2.5 text-sm", draggable && "cursor-grab", dropTarget && "border-foreground")}
+      className={cn("space-y-1 rounded-md border border-border bg-card p-2.5 text-sm", onOpenTicket !== undefined && "cursor-pointer hover:border-foreground/30", draggable && "cursor-grab", dropTarget && "border-foreground")}
       data-testid="ticket"
+      data-key={item.key}
       draggable={draggable}
+      // Tapping anywhere on the card opens the ticket panel; its own buttons and links keep their jobs (founder).
+      onClick={(event) => {
+        if (onOpenTicket === undefined) return;
+        if ((event.target as HTMLElement).closest("button, a, input, select, textarea, [role=button]") !== null) return;
+        onOpenTicket(item.key);
+      }}
       onDragStart={(event) => {
         event.dataTransfer.setData("text/factory-ticket", `${item.lane}|${item.id}`);
         event.dataTransfer.effectAllowed = "move";
@@ -1056,15 +1111,23 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
       }}
     >
       <div className="flex items-center gap-2">
-        {item.working ? (
-          <span className="relative flex size-2 shrink-0" aria-label="Working now" data-testid="working">
-            <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-500 opacity-75" />
+        {/* Green while the ticket is moving: pulsing while its agent works, steady
+            while that agent waits on a background job such as CI (founder, 25 Nov 2026). */}
+        {item.status === "running" ? (
+          <span className="relative flex size-2 shrink-0" aria-label={item.working ? "Working now" : "Moving: waiting on a background job"} data-testid={item.working ? "working" : "moving"}>
+            {item.working ? <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-500 opacity-75" /> : null}
             <span className="relative inline-flex size-2 rounded-full bg-emerald-500" />
           </span>
         ) : null}
-        <span className="font-mono font-medium">{item.key}</span>
+        {onOpenTicket === undefined ? (
+          <span className="font-mono font-medium">{item.key}</span>
+        ) : (
+          <button type="button" className="font-mono font-medium underline-offset-2 hover:underline" title={`Open ${item.key}`} data-testid="open-ticket" onClick={() => onOpenTicket(item.key)}>
+            {item.key}
+          </button>
+        )}
         <span className={cn("min-w-0 flex-1 truncate text-xs font-medium", note === "" ? "text-muted-foreground" : STATUS_STYLE[item.status])}>
-          {note === "" ? shown : `${shown} · ${note}`}
+          {note === "" || STATUS_REASON[item.status] !== undefined ? shown : `${shown} · ${note}`}
         </span>
         {item.parked ? (
           <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-xs text-secondary-foreground" data-testid="later">
@@ -1079,6 +1142,21 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
         <TicketLink url={ticketLink(config, item.key)} ticket={item.key} />
       </div>
       <p className="text-muted-foreground">{item.title}</p>
+      {note === "" || STATUS_REASON[item.status] === undefined ? null : (
+        <p className={cn("text-xs font-medium", STATUS_STYLE[item.status])} data-testid="status-reason">
+          {STATUS_REASON[item.status]}
+        </p>
+      )}
+      {waitingFor.length === 0 ? null : (
+        <p className="text-xs font-medium text-amber-600 dark:text-amber-400" data-testid="waiting-on">
+          Waiting on {waitingFor.join(", ")}
+        </p>
+      )}
+      {item.status !== "running" || !item.waitingNote ? null : (
+        <p className="text-xs text-muted-foreground" data-testid="stage-waiting">
+          Waiting: {item.waitingNote}
+        </p>
+      )}
       {item.riders.length === 0 ? null : (
         <ul className="space-y-0.5 text-xs text-muted-foreground" data-testid="riders">
           {item.riders.map((rider) => (
@@ -1183,7 +1261,7 @@ function ChangeNotePanel({ item, onClose, anchor }: { item: Item; onClose: () =>
   );
 }
 
-function Swimlanes({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work: Promise<unknown>) => void }) {
+function Swimlanes({ state, rpc, run, onOpenTicket }: { state: FactoryState; rpc: Rpc; run: (work: Promise<unknown>) => void; onOpenTicket?: (key: string) => void }) {
   const open = state.items.filter((item) => item.status !== "done" && item.status !== "archived" && item.status !== "cancelled");
   // Merged, with a workspace the founder has not archived yet.
   const finished = state.items.filter((item) => item.status === "done");
@@ -1197,9 +1275,9 @@ function Swimlanes({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (w
   };
   const [noteFor, setNoteFor] = useState<string | null>(null);
   const noteItem = noteFor === null ? undefined : state.items.find((item) => item.id === noteFor);
-  const card = (item: Item) => <Ticket key={item.id} item={item} config={state.config} rpc={rpc} run={run} onShowNote={(shown) => setNoteFor(shown.id)} {...moves(item)} />;
+  const card = (item: Item) => <Ticket key={item.id} item={item} config={state.config} rpc={rpc} run={run} onShowNote={(shown) => setNoteFor(shown.id)} onOpenTicket={onOpenTicket} {...moves(item)} />;
   if (lanes.length === 0) {
-    return <Empty>No tickets yet. Lanes fill from the swimlane schedule.</Empty>;
+    return <Empty>Nothing on the board yet. Lanes fill from the schedule.</Empty>;
   }
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const notePanel = noteItem?.changeNote == null ? null : <ChangeNotePanel item={noteItem} onClose={() => setNoteFor(null)} anchor={anchor} />;
@@ -1231,13 +1309,14 @@ function Swimlanes({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (w
           <tbody>
             {lanes.map((lane) => {
               const inLane = open.filter((item) => item.lane === lane);
-              // "In Progress" is the ticket in flight; a lane with only waiting tickets has none.
-              const head = inLane.find((item) => item.status !== "queued");
+              // "In Progress" is every ticket in flight in the lane: lanes keep moving past a
+              // ticket waiting on their phone check, so several can be (founder).
+              const inFlight = inLane.filter((item) => item.status !== "queued");
               return (
                 <tr key={lane} className="border-t border-border align-top" data-testid="lane">
                   <td className="px-3 py-3 text-sm font-medium">{lane}</td>
-                  <td className="space-y-2 px-3 py-3">{inLane.filter((item) => item !== head).map(card)}</td>
-                  <td className="px-3 py-3" data-testid="in-progress-column">{head === undefined ? null : card(head)}</td>
+                  <td className="space-y-2 px-3 py-3">{inLane.filter((item) => item.status === "queued").map(card)}</td>
+                  <td className="space-y-2 px-3 py-3" data-testid="in-progress-column">{inFlight.map(card)}</td>
                   <td className="space-y-2 px-3 py-3" data-testid="done-column">{finished.filter((item) => item.lane === lane).map(card)}</td>
                 </tr>
               );
@@ -1262,6 +1341,12 @@ function Roles({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work:
   const save = (config: Config) => run(rpc.call("saveConfig", { projectId, config }));
   const setRole = (id: string, patch: Partial<Role>) =>
     save({ ...state.config, roles: { ...state.config.roles, [id]: { ...state.config.roles[id]!, ...patch } } });
+  const persistentRoles = new Set(Object.values(state.config.agents).map((agent) => agent.role));
+  const roles = Object.entries(state.config.roles);
+  const groups = [
+    { label: "Persistent agents", roles: roles.filter(([id]) => persistentRoles.has(id)) },
+    { label: "Worker agents", roles: roles.filter(([id]) => !persistentRoles.has(id)) },
+  ];
   return (
     <div className="space-y-3">
       <div className="overflow-x-auto rounded-lg border border-border">
@@ -1271,96 +1356,139 @@ function Roles({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work:
               <th className="px-3 py-2 font-medium">Role</th>
               <th className="px-3 py-2 font-medium">Model</th>
               <th className="px-3 py-2 font-medium">Thinking</th>
-              <th className="px-3 py-2 font-medium">If its limit runs out</th>
+              <th className="px-3 py-2 font-medium">Backup model</th>
+              <th className="px-3 py-2 font-medium">Backup effort</th>
+              <th className="px-3 py-2 font-medium">When models are exhausted</th>
             </tr>
           </thead>
-          <tbody>
-            {Object.entries(state.config.roles).map(([id, role]) => {
-              const models = catalog.models.filter((model) => role.providerId === "" || model.providerId === role.providerId);
-              const reasoning = models.find((model) => model.id === role.model)?.reasoning ?? [];
-              // Keep a saved value selectable even when the catalog does not list it.
-              const withCurrent = (values: string[], current: string) =>
-                current === "" || values.includes(current) ? values : [current, ...values];
-              return (
-                <tr key={id} className="border-t border-border" data-testid="role">
-                  <td className="px-3 py-2">
-                    <div className="font-medium">{role.label}</div>
-                  </td>
-                  <td className="px-3 py-2">
-                    <select
-                      className={cn(selectClass, "w-56")}
-                      aria-label={`${role.label} model`}
-                      value={role.model === "" ? "" : `${role.providerId}|${role.model}`}
-                      onChange={(e) => {
-                        const [providerId = "", model = ""] = e.target.value.split("|");
-                        setRole(id, { providerId, model, reasoningLevel: "" });
-                      }}
-                    >
-                      <option value="">Project default</option>
-                      {role.model !== "" && !catalog.models.some((m) => m.providerId === role.providerId && m.id === role.model) ? (
-                        <option value={`${role.providerId}|${role.model}`}>{role.model}</option>
-                      ) : null}
-                      {catalog.providers.map((provider) => (
-                        <optgroup key={provider.id} label={provider.name}>
-                          {catalog.models
-                            .filter((m) => m.providerId === provider.id)
-                            .map((m) => (
-                              <option key={m.id} value={`${provider.id}|${m.id}`}>
-                                {m.name}
-                              </option>
-                            ))}
-                        </optgroup>
-                      ))}
-                    </select>
-                  </td>
-                  <td className="px-3 py-2">
-                    <select className={cn(selectClass, "w-24")} aria-label={`${role.label} thinking`} value={role.reasoningLevel} onChange={(e) => setRole(id, { reasoningLevel: e.target.value })}>
-                      <option value="">Default</option>
-                      {withCurrent(reasoning, role.reasoningLevel).map((level) => (
-                        <option key={level} value={level}>
-                          {level}
-                        </option>
-                      ))}
-                    </select>
-                  </td>
-                  <td className="px-3 py-2">
-                    <select
-                      className={cn(selectClass, "w-56")}
-                      aria-label={`${role.label} fallback`}
-                      value={role.fallbackModel === "" ? "" : `${role.fallbackProviderId || role.providerId}|${role.fallbackModel}`}
-                      onChange={(e) => {
-                        const [providerId = "", model = ""] = e.target.value.split("|");
-                        setRole(id, {
-                          fallbackProviderId: model === "" || providerId === role.providerId ? "" : providerId,
-                          fallbackModel: model,
-                          fallbackReasoningLevel: "",
-                        });
-                      }}
-                    >
-                      <option value="">Ask me</option>
-                      {role.fallbackModel !== "" &&
-                      !catalog.models.some((m) => m.providerId === (role.fallbackProviderId || role.providerId) && m.id === role.fallbackModel) ? (
-                        <option value={`${role.fallbackProviderId || role.providerId}|${role.fallbackModel}`}>
-                          {role.fallbackModel}
-                        </option>
-                      ) : null}
-                      {catalog.providers.map((provider) => (
-                        <optgroup key={provider.id} label={provider.name}>
-                          {catalog.models
-                            .filter((m) => m.providerId === provider.id && !(provider.id === role.providerId && m.id === role.model))
-                            .map((m) => (
-                              <option key={m.id} value={`${provider.id}|${m.id}`}>
-                                {m.name}
-                              </option>
-                            ))}
-                        </optgroup>
-                      ))}
-                    </select>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
+          {groups.filter((group) => group.roles.length > 0).map((group) => (
+            <tbody key={group.label}>
+              <tr className="border-t border-border bg-secondary/40">
+                <th scope="rowgroup" colSpan={6} className="px-3 py-2 text-xs font-semibold">{group.label}</th>
+              </tr>
+              {group.roles.map(([id, role]) => {
+                const models = catalog.models.filter((model) => role.providerId === "" || model.providerId === role.providerId);
+                const reasoning = models.find((model) => model.id === role.model)?.reasoning ?? [];
+                const fallbackProvider = role.fallbackProviderId || role.providerId;
+                const fallbackReasoning = catalog.models.find(
+                  (model) => model.providerId === fallbackProvider && model.id === role.fallbackModel,
+                )?.reasoning ?? [];
+                // Keep a saved value selectable even when the catalog does not list it.
+                const withCurrent = (values: string[], current: string) =>
+                  current === "" || values.includes(current) ? values : [current, ...values];
+                return (
+                  <tr key={id} className="border-t border-border" data-testid="role">
+                    <td className="px-3 py-2">
+                      <div className="font-medium">{role.label}</div>
+                    </td>
+                    <td className="px-3 py-2">
+                      <select
+                        className={cn(selectClass, "w-56")}
+                        aria-label={`${role.label} model`}
+                        value={role.model === "" ? "" : `${role.providerId}|${role.model}`}
+                        onChange={(e) => {
+                          const [providerId = "", model = ""] = e.target.value.split("|");
+                          setRole(id, {
+                            providerId,
+                            model,
+                            reasoningLevel: "",
+                            fallbackProviderId: role.fallbackModel === "" || fallbackProvider === providerId ? "" : fallbackProvider,
+                          });
+                        }}
+                      >
+                        <option value="">Project default</option>
+                        {role.model !== "" && !catalog.models.some((m) => m.providerId === role.providerId && m.id === role.model) ? (
+                          <option value={`${role.providerId}|${role.model}`}>{role.model}</option>
+                        ) : null}
+                        {catalog.providers.map((provider) => (
+                          <optgroup key={provider.id} label={provider.name}>
+                            {catalog.models
+                              .filter((m) => m.providerId === provider.id)
+                              .map((m) => (
+                                <option key={m.id} value={`${provider.id}|${m.id}`}>
+                                  {m.name}
+                                </option>
+                              ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                    </td>
+                    <td className="px-3 py-2">
+                      <select className={cn(selectClass, "w-24")} aria-label={`${role.label} thinking`} value={role.reasoningLevel} onChange={(e) => setRole(id, { reasoningLevel: e.target.value })}>
+                        <option value="">Default</option>
+                        {withCurrent(reasoning, role.reasoningLevel).map((level) => (
+                          <option key={level} value={level}>
+                            {level}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+                    <td className="px-3 py-2">
+                      <select
+                        className={cn(selectClass, "w-56")}
+                        aria-label={`${role.label} fallback`}
+                        value={role.fallbackModel === "" ? "" : `${fallbackProvider}|${role.fallbackModel}`}
+                        onChange={(e) => {
+                          const [providerId = "", model = ""] = e.target.value.split("|");
+                          setRole(id, {
+                            fallbackProviderId: model === "" || providerId === role.providerId ? "" : providerId,
+                            fallbackModel: model,
+                            fallbackReasoningLevel: "",
+                          });
+                        }}
+                      >
+                        <option value="">No backup</option>
+                        {role.fallbackModel !== "" &&
+                        !catalog.models.some((m) => m.providerId === fallbackProvider && m.id === role.fallbackModel) ? (
+                          <option value={`${fallbackProvider}|${role.fallbackModel}`}>
+                            {role.fallbackModel}
+                          </option>
+                        ) : null}
+                        {catalog.providers.map((provider) => (
+                          <optgroup key={provider.id} label={provider.name}>
+                            {catalog.models
+                              .filter((m) => m.providerId === provider.id && !(provider.id === role.providerId && m.id === role.model))
+                              .map((m) => (
+                                <option key={m.id} value={`${provider.id}|${m.id}`}>
+                                  {m.name}
+                                </option>
+                              ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                    </td>
+                    <td className="px-3 py-2">
+                      <select
+                        className={cn(selectClass, "w-36 disabled:opacity-50")}
+                        aria-label={`${role.label} backup effort`}
+                        value={role.fallbackModel === "" ? "" : role.fallbackReasoningLevel}
+                        disabled={role.fallbackModel === ""}
+                        onChange={(e) => setRole(id, { fallbackReasoningLevel: e.target.value })}
+                      >
+                        <option value="">{role.fallbackModel === ""
+                          ? "—"
+                          : fallbackProvider === role.providerId && role.reasoningLevel !== "" ? "Use primary effort" : "Default"}</option>
+                        {withCurrent(fallbackReasoning, role.fallbackReasoningLevel).map((level) => (
+                          <option key={level} value={level}>{level}</option>
+                        ))}
+                      </select>
+                    </td>
+                    <td className="px-3 py-2">
+                      <select
+                        className={cn(selectClass, "w-32")}
+                        aria-label={`${role.label} when models are exhausted`}
+                        value={role.waitForReset ? "wait" : "ask"}
+                        onChange={(e) => setRole(id, { waitForReset: e.target.value === "wait" })}
+                      >
+                        <option value="ask">Send to Architect</option>
+                        <option value="wait">Wait for reset</option>
+                      </select>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          ))}
         </table>
       </div>
     </div>
@@ -1540,6 +1668,8 @@ function usePanelWidth() {
 function InboxPage() {
   const { rpc, state, error, run } = useFactory();
   const panel = usePanelWidth();
+  const inboxNavigate = useBbNavigate();
+  const ticketPanel = useTicketPanel(rpc, state?.projectId ?? null, (threadId) => openThreadOrAgent(inboxNavigate, threadId));
   // Which entry is open is remembered for this page alone, so the panel is
   // as they left it when they come back from a thread or another page.
   const [openId, setOpen] = useState<string | null>(() => (typeof localStorage === "undefined" ? null : localStorage.getItem(OPEN_KEY)));
@@ -1562,7 +1692,7 @@ function InboxPage() {
       setOpenId(after.find((id) => ids.includes(id)) ?? null);
       // They dealt with it: the files they had open beside it (a before/after
       // image, a plan) close, tabs and all, and so does the panel. A terminal
-      // such as Run stays open (founder, 25 Nov 2026).
+      // such as Run stays open (founder).
       const tabs = appPanel.getTabs();
       // A check image opens in the factory's own viewer, a plugin tab.
       const files = tabs.tabs.filter((tab) => tab.detail.kind === "file" || (tab.detail.kind === "plugin" && tab.detail.pluginId === pluginId));
@@ -1587,6 +1717,7 @@ function InboxPage() {
   const openSteps = open === null ? 0 : stepCount(open);
   return (
     <div className="flex h-full min-h-0 flex-1">
+      {ticketPanel.panel}
       <div className={cn("min-w-0 flex-1", open !== null && "hidden lg:block")}>
         <Page title="Inbox" width={open === null ? "max-w-5xl" : "max-w-xl"} error={error} aside={<span className="text-sm text-muted-foreground">{state.inbox.length === 0 ? "Nothing needs you" : `${state.inbox.length} waiting`}</span>}>
           <div className={cn("grid gap-6", open === null && "lg:grid-cols-2")}>
@@ -1630,7 +1761,13 @@ function InboxPage() {
           <div className="flex items-start gap-3 border-b border-border px-5 py-4">
             <div className="min-w-0 flex-1 space-y-1">
               <p className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
-                <span className="font-mono font-medium text-foreground">{openItem?.key ?? open.from}</span>
+                {openItem !== undefined && state.config.ticketsPath !== "" ? (
+                  <button type="button" className="font-mono font-medium text-foreground underline-offset-2 hover:underline" title={`Open ${openItem.key}`} data-testid="inbox-open-ticket" onClick={() => ticketPanel.open(openItem.key)}>
+                    {openItem.key}
+                  </button>
+                ) : (
+                  <span className="font-mono font-medium text-foreground">{openItem?.key ?? open.from}</span>
+                )}
                 <span>{KIND_LABEL[open.kind]}</span>
                 {openSteps === 0 ? null : <span>{openSteps} steps</span>}
                 <span>{ago(open.createdAt)}</span>
@@ -1650,11 +1787,190 @@ function InboxPage() {
 
 function SwimlanesPage() {
   const { rpc, state, error, run, selectProject } = useFactory();
+  const navigate = useBbNavigate();
+  const tickets = useTicketPanel(rpc, state?.projectId ?? null, (threadId) => openThreadOrAgent(navigate, threadId));
+  if (state === null) return <Loading error={error} />;
+  const ticketsKept = state.config.ticketsPath !== "";
+  return (
+    <Page title="Board" width="max-w-6xl" error={error} aside={<ProjectPicker state={state} selectProject={selectProject} />}>
+      {tickets.panel}
+      {state.projectId === null ? <Empty>Add a project to bb to start a factory.</Empty> : <Swimlanes state={state} rpc={rpc} run={run} onOpenTicket={ticketsKept ? tickets.open : undefined} />}
+    </Page>
+  );
+}
+
+/** Every ticket, grouped by status then priority, in the order they drag (founder). */
+/** The tickets pages share one frame: the project's tickets, the panel, and what to say when there are none. */
+function TicketsPage({ title, closed, children }: { title: string; closed: boolean; children: (props: { rpc: Rpc; projectId: string; data: NonNullable<ReturnType<typeof useTickets>["data"]>; openKey: string | null; open: (key: string) => void; close: () => void; run: (work: Promise<unknown>) => void }) => ReactNode }) {
+  const { rpc, state, error, run, selectProject } = useFactory();
+  const navigate = useBbNavigate();
+  const projectId = state?.projectId ?? null;
+  const { data, error: ticketsError, refetch } = useTickets(rpc, projectId, closed);
+  const tickets = useTicketPanel(rpc, projectId, (threadId) => openThreadOrAgent(navigate, threadId));
   if (state === null) return <Loading error={error} />;
   return (
-    <Page title="Swimlanes" width="max-w-6xl" error={error} aside={<ProjectPicker state={state} selectProject={selectProject} />}>
-      {state.projectId === null ? <Empty>Add a project to bb to start a factory.</Empty> : <Swimlanes state={state} rpc={rpc} run={run} />}
+    <Page title={title} width="max-w-6xl" error={error ?? ticketsError} aside={<ProjectPicker state={state} selectProject={selectProject} />}>
+      {tickets.panel}
+      {projectId === null ? (
+        <Empty>Add a project to bb to start a factory.</Empty>
+      ) : data === null ? (
+        <Empty>Loading tickets…</Empty>
+      ) : !data.enabled ? (
+        <Empty>This project keeps no tickets here yet.</Empty>
+      ) : (
+        <>
+          {data.problems.length === 0 ? null : (
+            <p className="text-sm text-destructive" data-testid="backlog-problems">
+              {data.problems.length === 1 ? "One ticket file cannot be read" : `${data.problems.length} ticket files cannot be read`}: {data.problems.map((problem) => `${problem.folder} (${problem.error})`).join("; ")}
+            </p>
+          )}
+          {children({ rpc, projectId, data, openKey: tickets.openKey, open: tickets.open, close: tickets.close, run: (work) => run(work.then(refetch)) })}
+        </>
+      )}
     </Page>
+  );
+}
+
+/** The backlog as a board: Bugs & tech debt, Product backlog and Ideas, a row per status (founder). */
+function BacklogPage() {
+  // The New ticket form, open instead of a ticket panel (founder).
+  const [creating, setCreating] = useState(false);
+  return (
+    <TicketsPage title="Backlog" closed={false}>
+      {({ rpc, projectId, data, openKey, open, close, run }) => (
+        <>
+          {creating ? (
+            <NewTicketPanel
+              rpc={rpc}
+              projectId={projectId}
+              categories={data.categories}
+              tickets={data.tickets}
+              onClose={() => setCreating(false)}
+              onCreated={(key) => {
+                setCreating(false);
+                open(key);
+              }}
+            />
+          ) : null}
+          <BacklogBoard
+            rpc={rpc}
+            projectId={projectId}
+            tickets={data.tickets}
+            categories={data.categories}
+            live={data.live}
+            openKey={openKey}
+            onOpen={(key) => {
+              setCreating(false);
+              open(key);
+            }}
+            run={run}
+            actions={
+              <Button
+                className="h-10 shrink-0 sm:h-9"
+                onClick={() => {
+                  close();
+                  setCreating(true);
+                }}
+                data-testid="new-ticket-open"
+              >
+                New ticket
+              </Button>
+            }
+          />
+        </>
+      )}
+    </TicketsPage>
+  );
+}
+
+/** Finished work: done and canceled tickets, newest first (founder). */
+function DonePage() {
+  return (
+    <TicketsPage title="Done" closed>
+      {({ data, openKey, open }) => <DoneView tickets={data.tickets} live={data.live} openKey={openKey} onOpen={open} />}
+    </TicketsPage>
+  );
+}
+
+/**
+ * The backlog's categories, left to right (founder): the Backlog
+ * page's columns and the values a backlog ticket's category may take.
+ */
+function BacklogCategoriesSettings({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work: Promise<unknown>) => void }) {
+  const { projectId } = state;
+  const categories = state.config.backlogCategories;
+  const [labels, setLabels] = useState<Record<string, string>>({});
+  const [newId, setNewId] = useState("");
+  const [newLabel, setNewLabel] = useState("");
+  const save = (next: typeof categories) => {
+    if (projectId === null) return;
+    run(rpc.call("saveConfig", { projectId, config: { ...state.config, backlogCategories: next } }));
+  };
+  const swap = (index: number, to: number) => {
+    const next = [...categories];
+    const [moved] = next.splice(index, 1);
+    next.splice(to, 0, moved!);
+    save(next);
+  };
+  const rename = (id: string) => {
+    const label = (labels[id] ?? "").trim();
+    if (label === "" || label === categories.find((category) => category.id === id)?.label) return;
+    save(categories.map((category) => (category.id === id ? { ...category, label } : category)));
+  };
+  const idOk = /^[a-z][a-z0-9-]{0,30}$/.test(newId.trim()) && !categories.some((category) => category.id === newId.trim());
+  const input = "rounded-md border border-input bg-transparent px-2 py-1 text-sm outline-none focus-visible:border-ring";
+  return (
+    <div className="space-y-3 rounded-lg border border-border p-4 text-sm" data-testid="backlog-categories-settings">
+      <div>
+        <p className="font-medium">Backlog categories</p>
+        <p className="text-xs text-muted-foreground">The Backlog's columns, left to right. A ticket in the backlog belongs to one; agents use the id.</p>
+      </div>
+      <ul className="space-y-2">
+        {categories.map((category, index) => (
+          <li key={category.id} className="flex flex-wrap items-center gap-2" data-testid="backlog-category" data-id={category.id}>
+            <input
+              className={cn(input, "min-w-0 flex-1 sm:max-w-xs")}
+              aria-label={`Label for ${category.id}`}
+              value={labels[category.id] ?? category.label}
+              onChange={(event) => setLabels({ ...labels, [category.id]: event.target.value })}
+              onBlur={() => rename(category.id)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") rename(category.id);
+              }}
+              data-testid="backlog-category-label"
+            />
+            <span className="font-mono text-xs text-muted-foreground">{category.id}</span>
+            <span className="ml-auto flex gap-1">
+              <Button variant="ghost" size="sm" className="h-8 px-2" disabled={index === 0} onClick={() => swap(index, index - 1)} aria-label={`Move ${category.label} left`}>←</Button>
+              <Button variant="ghost" size="sm" className="h-8 px-2" disabled={index === categories.length - 1} onClick={() => swap(index, index + 1)} aria-label={`Move ${category.label} right`}>→</Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 px-2 text-muted-foreground"
+                disabled={categories.length === 1}
+                onClick={() => save(categories.filter((other) => other.id !== category.id))}
+              >
+                Remove
+              </Button>
+            </span>
+          </li>
+        ))}
+      </ul>
+      <form
+        className="flex flex-wrap items-center gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!idOk || newLabel.trim() === "") return;
+          save([...categories, { id: newId.trim(), label: newLabel.trim() }]);
+          setNewId("");
+          setNewLabel("");
+        }}
+      >
+        <input className={cn(input, "w-28 font-mono")} placeholder="id" aria-label="New category id" value={newId} onChange={(event) => setNewId(event.target.value.toLowerCase())} />
+        <input className={cn(input, "min-w-0 flex-1 sm:max-w-xs")} placeholder="Label" aria-label="New category label" value={newLabel} onChange={(event) => setNewLabel(event.target.value)} />
+        <Button type="submit" size="sm" variant="outline" className="h-8" disabled={!idOk || newLabel.trim() === "" || categories.length >= 8}>Add</Button>
+      </form>
+    </div>
   );
 }
 
@@ -1717,6 +2033,9 @@ function SettingsPage() {
           </Section>
           <Section title="Who plays each role">
             <Roles state={state} rpc={rpc} run={run} />
+          </Section>
+          <Section title="Backlog">
+            <BacklogCategoriesSettings state={state} rpc={rpc} run={run} />
           </Section>
           <Section title="Other settings">
             <OtherSettings state={state} rpc={rpc} run={run} />
@@ -1905,7 +2224,7 @@ function useAgentsBadge() {
   const { agents } = useAgents();
   const unread = agents.filter((agent) => agent.thread?.isUnread === true).length;
   if (unread > 0) return { count: unread, label: `${unread} agent${unread === 1 ? "" : "s"} with unread messages` };
-  // A green dot while an agent works (founder, 25 Nov 2026); WORKING_DOT_CSS colours it.
+  // A green dot while an agent works (founder); WORKING_DOT_CSS colours it.
   const working = agents.filter((agent) => agent.thread?.status === "active").length;
   return working === 0 ? null : { label: `${working} agent${working === 1 ? "" : "s"} working` };
 }
@@ -1971,12 +2290,12 @@ function useInboxBadge() {
 
 /**
  * bb clips every mention pill to one line. A Reply pill names the question it
- * answers, so ours wrap instead and show the whole question (founder, 24 Nov 2026).
+ * answers, so ours wrap instead and show the whole question (founder).
  */
 const REPLY_PILL_CSS = `
 /* bb draws badge dots in grey or amber only; working and moving are green. */
-button[aria-label^="Swimlanes,"][aria-label$=" moving"] [data-nav-rail-badge] span,
-button[aria-label^="Swimlanes,"][aria-label$=" moving"] [data-nav-rail-badge]:empty,
+button[aria-label^="Board,"][aria-label$=" moving"] [data-nav-rail-badge] span,
+button[aria-label^="Board,"][aria-label$=" moving"] [data-nav-rail-badge]:empty,
 button[aria-label^="Agents,"][aria-label$=" working"] [data-nav-rail-badge] span,
 button[aria-label^="Agents,"][aria-label$=" working"] [data-nav-rail-badge]:empty { background: #10b981 !important; }
 .prompt-mention-pill[data-prompt-mention-resource*='"pluginId":"solo-factor"'] { border-radius: 0.5rem; white-space: normal; }
@@ -1990,7 +2309,7 @@ function ReplyPillStyle() {
  * Check images open in bb's file panel with this viewer: it fits the panel's
  * width, then zooms in place (the + and − buttons, pinch or Ctrl/⌘-scroll
  * around the pointer, double-click) and pans by dragging. bb's own preview only
- * opens a lightbox that shrinks a tall sheet to fit (founder, 25 Nov 2026).
+ * opens a lightbox that shrinks a tall sheet to fit (founder).
  */
 const IMAGE_VIEWER_ID = "check-image";
 const ZOOM_STEPS = [1, 1.5, 2, 3, 4, 6, 8];
@@ -2127,7 +2446,9 @@ export default definePluginApp((app) => {
     },
   });
   app.slots.navPanel({ id: "factory", title: "Inbox", icon: "Mail", path: "factory", component: InboxPage, experimental_useBadge: useInboxBadge });
-  app.slots.navPanel({ id: "factory-lanes", title: "Swimlanes", icon: "Workflow", path: "factory-lanes", component: SwimlanesPage, experimental_useBadge: useSwimlanesBadge });
+  app.slots.navPanel({ id: "factory-lanes", title: "Board", icon: "Workflow", path: "factory-lanes", component: SwimlanesPage, experimental_useBadge: useSwimlanesBadge });
+  app.slots.navPanel({ id: "factory-backlog", title: "Backlog", icon: "ListTodo", path: "factory-backlog", component: BacklogPage });
+  app.slots.navPanel({ id: "factory-done", title: "Done", icon: "CircleCheck", path: "factory-done", component: DonePage });
   app.slots.navPanel({ id: "factory-agents", title: "Agents", icon: "Bot", path: "factory-agents", component: AgentsPage, experimental_sidebar: AgentsSidebar, experimental_useBadge: useAgentsBadge });
   app.slots.navPanel({ id: "factory-settings", title: "Factory settings", icon: "SlidersHorizontal", path: "factory-settings", component: SettingsPage });
 });

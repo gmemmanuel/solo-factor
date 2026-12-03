@@ -45,7 +45,7 @@ here.
      a user can see** (an analytics SDK, a database client, server-side
      imports, a major version with no visible effect): these are yours end
      to end. File the ticket
-     yourself with the project's issue skill and its **Maintenance** label,
+     yourself as type **chore** (`factory_ticket_new`),
      write its plan with the planning skill (Builder: Full-stack unless it is
      UI work), and queue it in your lane: `bb solo-factor enqueue <KEY> <title>
      --lane Maintenance --pipeline planned --tier N --builder fullstack`. It
@@ -63,7 +63,7 @@ here.
      reaches the app is filed and queued as above the same day, marked
      urgent in its title.
    - **Major versions of tooling** are not covered by the standing approval
-     (the project's rule keeps it to non-major); file them as Maintenance
+     (the project's rule keeps it to non-major); file them as chore
      tickets like an app update.
 4. Report in this thread, a few lines the founder can read cold: what you
    updated, what you proposed and why, what you could not check, and

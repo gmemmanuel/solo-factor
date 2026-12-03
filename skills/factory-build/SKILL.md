@@ -24,7 +24,9 @@ node scripts/factory/plan-doc.mjs
 - **Exit 1** is anything else. Stop and report `blocked` with its message.
   A missing plan is never evidence that something is a small bug.
 
-With a tracker, move the ticket to its started state as you begin.
+As you begin, record the branch on the ticket, so later stages find it:
+`bb solo-factor ticket set <KEY> --branch <branch>`. Name the branch for the
+ticket (`app-12-short-title`).
 
 ## Build the contract as written
 

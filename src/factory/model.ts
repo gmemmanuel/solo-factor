@@ -17,6 +17,8 @@ export const roleSchema = z.object({
   fallbackProviderId: z.string().max(80).default(""),
   fallbackModel: z.string().max(120).default(""),
   fallbackReasoningLevel: z.string().max(40).default(""),
+  /** What to do after the configured model choices are exhausted. */
+  waitForReset: z.boolean().default(false),
 });
 export type Role = z.infer<typeof roleSchema>;
 
@@ -62,11 +64,52 @@ export const configSchema = z.object({
   defaultPipeline: z.string().min(1),
   /** Tickets being worked at once, across all lanes. */
   maxActiveItems: z.number().int().min(1).max(64),
+  /** Stages with a running agent at once, across all lanes: the founder's memory limit (six, 2026-11-15). */
+  maxRunningStages: z.number().int().min(1).max(64).default(6),
   agents: z.record(z.string(), standingAgentSchema),
   /** Where a ticket is tracked, with {key} for its number. Empty means no link. */
   ticketUrl: z.string().max(300).default(""),
   /** The founder's order for the standing agents in the Agents list. */
   agentOrder: z.array(z.string()).default([]),
+  /**
+   * A command run in the project's checkout with open ticket keys as
+   * arguments. It prints JSON mapping each key to "open", "done" or
+   * "cancelled" in the tracker. Empty: the factory never asks.
+   */
+  trackerStatesCommand: z.string().max(500).default(""),
+  /**
+   * Run in the project's checkout when the founder approves a phone check,
+   * with `--checkout <ticket worktree> --since <ISO time the check was posted>
+   * --key <KEY>`. Exit 3 refuses the approval and its output is shown to them
+   * (dev was running another branch's server code while they tested); any other
+   * failure approves anyway, with a log line. Empty: approvals are not checked.
+   */
+  checkVerifyCommand: z.string().max(500).default(""),
+  /**
+   * The project's tickets folder (one folder per ticket, `ticket.md` inside),
+   * usually `<planning vault>/Tickets`. Empty: no ticket tools or pages.
+   */
+  ticketsPath: z.string().max(500).default(""),
+  /**
+   * Commits and publishes ticket files: run in the vault's root as
+   * `<command> -m <message> -- <vault-relative paths…>`. Empty: files are
+   * written and left uncommitted.
+   */
+  vaultSyncCommand: z.string().max(500).default(""),
+  /**
+   * The backlog's categories, left to right (founder): a ticket in
+   * the backlog has one (stored as its `shelf`). Ids are short lowercase words.
+   */
+  backlogCategories: z
+    .array(z.object({ id: z.string().regex(/^[a-z][a-z0-9-]{0,30}$/), label: z.string().trim().min(1).max(40) }))
+    .max(8)
+    .default([
+      { id: "ideas", label: "Ideas" },
+      { id: "product", label: "Product backlog" },
+      { id: "bugs", label: "Bugs & tech debt" },
+    ]),
+  /** Prefix for new ticket keys ("APP"). Empty: the prefix existing tickets use. */
+  ticketKeyPrefix: z.string().max(12).default(""),
 });
 export type Config = z.infer<typeof configSchema>;
 
@@ -108,7 +151,7 @@ export const itemSchema = z.object({
   pipeline: z.string(),
   /** The plan's implementer tier (1 to 3), when it declares one. */
   tier: z.number().int().min(1).max(3).nullable().default(null),
-  /** Which builder the plan names: UI work runs on the UI builder roles (founder, 22 Nov 2026). */
+  /** Which builder the plan names: UI work runs on the UI builder roles (founder). */
   builder: z.enum(["ui", "fullstack"]).nullable().default(null),
   /**
    * Tickets this one must wait for (a dependency, or another lane's ticket on
@@ -139,7 +182,7 @@ export const itemSchema = z.object({
       returned: z.boolean().default(false),
       /** The test account they sign in with ("email / password"); the project's Run script signs the dev build into it. */
       account: z.string().default(""),
-      /** Before/after renders of the changed screens, shown above the steps (founder, 25 Nov 2026). */
+      /** Before/after renders of the changed screens, shown above the steps (founder). */
       screenshots: z.array(attachmentSchema).default([]),
     })
     .nullable()
@@ -169,6 +212,21 @@ export const itemSchema = z.object({
   /** The owner's thread has been told it is the owner. False for threads that predate owners. */
   ownerBriefed: z.boolean().default(false),
   nudged: z.boolean(),
+  /** The current stage said it is waiting on another agent; quiet is not a stall until it wakes. */
+  waitingNote: z.string().nullable().default(null),
+  /** Started, then held for a free running slot (e.g. approved at the founder gate while six ran); it goes before new starts. */
+  resumePending: z.boolean().default(false),
+  /** When the stage said it was waiting; a wait long past its stated length is checked on. */
+  waitingSince: z.number().nullable().default(null),
+  /** The pull request a finished pipeline's last report named; null when it named none (nothing merged). */
+  pr: z.number().nullable().default(null),
+  /** A long command the factory runs for the stage in a bb terminal, which outlives the stage's turn. */
+  background: z
+    .object({ terminalId: z.string(), command: z.string(), startedAt: z.number(), expectedMinutes: z.number().nullable() })
+    .nullable()
+    .default(null),
+  /** This stall went to the issue owner; if the stage stays quiet the founder hears next. */
+  stallOwnerSent: z.boolean().default(false),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
@@ -221,7 +279,9 @@ export type AgentState = z.infer<typeof agentStateSchema>;
 export type ThreadBinding =
   | { kind: "stage"; itemId: string; stage: string }
   | { kind: "owner"; itemId: string }
-  | { kind: "agent"; agentId: string; projectId: string };
+  | { kind: "agent"; agentId: string; projectId: string }
+  /** A blinded assessor: reads one isolated packets folder, has no factory tools. */
+  | { kind: "assessor"; projectId: string };
 
 export function fillTemplate(
   template: string,
@@ -251,8 +311,10 @@ export function stageRoleId(stage: { role: string; tierRoles: Record<string, str
 }
 
 /**
- * The Integrator's lane (founder, 23 Nov 2026): its maintenance tickets are
+ * The Integrator's lane (founder): its maintenance tickets are
  * real tickets with a swimlane, but the Architect's schedule does not own
  * them, so a schedule sync never cancels or moves what is queued here.
  */
 export const MAINTENANCE_LANE = "Maintenance";
+
+export { prFromReport } from "./pr.js";

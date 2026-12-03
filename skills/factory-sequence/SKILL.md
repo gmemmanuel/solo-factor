@@ -38,7 +38,7 @@ node scripts/factory/sequence.mjs collect
 ```
 
 It prints every open ticket with its next step (`plan`, `review`, `build`,
-`small-bug`, `later`, `in-flight`), the tracker's blockers, and every pair
+`small-bug`, `later`, `in-flight`), each ticket's open blockers, and every pair
 of tickets that share a file. A ticket's files are what its plan's
 `## Surfaces` declares plus what its branch has already changed. It also
 prints `board_sha256` and where to write the schedule.
@@ -118,8 +118,10 @@ plan's tier and builder, and waits for the tickets the script worked out.
 Report in a few lines: what can run now, what waits and for what, and any
 ticket whose surface is not declared.
 
-## With a tracker
+## Dependencies
 
-`sequence.mjs reconcile --apply` makes the tracker's plan labels match the
-plans that exist. Blocking relations in the tracker are honoured as
-dependencies; never waive one as "just merge coordination".
+A ticket's `blocked_by` field is a dependency, and both the scheduler and
+the factory honour it: a blocked ticket never starts ahead of its blocker.
+Never waive one as "just merge coordination". If the order is wrong, change
+the field (`bb solo-factor ticket unblock <KEY> --by <KEY>`), with the reason
+in a note.

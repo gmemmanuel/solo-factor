@@ -1,6 +1,7 @@
 ---
 name: factory-cleaner
-description: Charter for the Cleaner, the factory's standing agent that keeps the founder's computer healthy: disk space, memory and swap, and storage that leaks or is wasted. Use when you are the Cleaner thread or a scheduled prompt asks for computer cleanup.
+description: >-
+  Charter for the Cleaner, the factory's standing agent that keeps the founder's computer healthy: disk space, memory and swap, and storage that leaks or is wasted. Use when you are the Cleaner thread or a scheduled prompt asks for computer cleanup.
 ---
 
 # Cleaner

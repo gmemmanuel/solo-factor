@@ -4,12 +4,12 @@
 // tickets are sample data (the same story as docs/index.html).
 //
 //   node scripts/live-check.mjs --keep     # leaves a throwaway bb at :38990
-//   node scripts/demo-shots.mjs            # reseeds it and writes docs/assets/screen-inbox.png and screen-swimlanes.png
+//   node scripts/demo-shots.mjs            # reseeds it and writes docs/assets/screen-inbox.png, screen-board.png and screen-backlog.png
 //   kill -- -<pid printed by the live check>
 //
 // Like the live check, this never touches your real bb and uses the free echo model.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -84,6 +84,40 @@ const beforeAfter = join(work, "demo-before-after.png");
   await page.close();
 }
 
+// The project's tickets live in a planning repository, as they would for real.
+const planning = join(work, "demo-planning");
+rmSync(planning, { recursive: true, force: true });
+execFileSync(process.execPath, [join(root, "kit", "planning-init.mjs"), planning], { stdio: "ignore" });
+execFileSync("git", ["-C", planning, "-c", "user.email=demo@example.com", "-c", "user.name=Demo", "commit", "-q", "--allow-empty", "-m", "start"]);
+const tickets = join(planning, "Tickets");
+const sync = join(work, "demo-sync.sh");
+writeFileSync(sync, '#!/bin/sh\nmsg="$2"; shift 3\ngit add -- "$@" && git -c user.email=demo@example.com -c user.name=Demo commit -q -m "$msg" -- "$@"\n', { mode: 0o755 });
+fx(["tickets-config", "--path", tickets, "--sync-command", sync, "--prefix", "APP"]);
+fx(["agent", "start", "architect"]);
+const architect = await until(() => JSON.parse(bb(["thread", "list", "--project", project, "--json"])).find((thread) => thread.title === "Architect")?.id);
+// Keys follow the highest number in the folder, so an empty folder sets the next one.
+const file = (number, type, title, extra = []) => {
+  const holder = join(tickets, `APP-${number - 1} - holder`);
+  mkdirSync(holder, { recursive: true });
+  const key = fx(["ticket", "new", "--type", type, "--title", title, ...extra], architect);
+  rmSync(holder, { recursive: true, force: true });
+  return key;
+};
+file(209, "feature", "Typo-tolerant search", ["--priority", "high"]);
+file(211, "chore", "Analytics SDK update", ["--priority", "normal"]);
+file(212, "bug", "Coupon applies twice", ["--priority", "urgent", "--body", "## Product impact\n\nToday: editing a cart after applying a coupon discounts the order again. One customer paid $64.80 on an $81 order.\n\nAfter: a coupon applies once, however many times the cart is re-priced.\n\n## Definition of done\n\nApply SPRING10, change a quantity, and the total shows one discount."]);
+file(214, "improvement", "Recent searches", ["--priority", "normal"]);
+file(216, "feature", "Gift cards at checkout", ["--priority", "high"]);
+file(218, "improvement", "Search by SKU", ["--priority", "normal"]);
+const backlog = (number, type, title, category, priority) => file(number, type, title, ["--priority", priority, "--status", "backlog", "--category", category]);
+backlog(220, "feature", "Save a cart for later", "ideas", "normal");
+backlog(221, "feature", "Bundle discounts", "ideas", "low");
+backlog(222, "improvement", "Order history filters", "product", "high");
+backlog(223, "feature", "Reorder in one tap", "product", "high");
+backlog(224, "improvement", "Guest checkout", "product", "normal");
+backlog(225, "bug", "Search results flicker on slow networks", "bugs", "high");
+backlog(226, "chore", "Remove the old pricing module", "bugs", "low");
+
 // The story: one ticket waiting for the founder to try it, one merged, three
 // queued behind them, and one decision. The echo model cannot report, so a
 // ticket left "running" stalls within seconds: every ticket here is driven to
@@ -103,20 +137,19 @@ fx(["enqueue", "APP-209", "Typo-tolerant search", "--lane", "Search", "--pipelin
 await drive("APP-209", "build", ["--summary", "Search now matches one-letter typos. Branch app-209-typo-tolerant-search.", "--no-founder-check", "No screen changes; results only."]);
 await drive("APP-209", "code-review", ["--summary", "Reviewed; nothing to fix.",
   "--before", "Searching \"runing shoes\" found nothing.", "--after", "A one-letter typo still finds the product: \"runing shoes\" returns running shoes.", "--why", "A third of failed searches last week were single typos."]);
-await drive("APP-209", "ship", ["--summary", "Merged."]);
+await drive("APP-209", "ship", ["--summary", "Merged PR #214."]);
 await until(() => ticket("APP-209")?.status === "done");
 
-// Queued work that waits for the ticket at the founder's gate, so nothing starts and stalls.
+// Queued work is blocked on the ticket at the founder's gate, so nothing starts and stalls.
+for (const key of ["APP-216", "APP-214", "APP-218", "APP-211"]) fx(["ticket", "block", key, "--by", "APP-212"]);
 const queued = (key, title, pipeline, tier) => ({ key, title, pipeline, tier, waitingOn: ["APP-212"] });
 bb(["solo-factor", "sync", JSON.stringify({ lanes: [
   { name: "Checkout", items: [{ key: "APP-212", title: "Coupon applies twice", pipeline: "reviewed" }, queued("APP-216", "Gift cards at checkout", "planned", 2)] },
-  { name: "Search", items: [queued("APP-214", "Recent searches", "planned", 1), queued("APP-218", "Search by SKU", "reviewed", 1)] },
-  { name: "Maintenance", items: [queued("APP-211", "Analytics SDK update", "reviewed", 1)] },
+  { name: "Search", items: [queued("APP-214", "Recent searches", "planned", 1), queued("APP-218", "Search by SKU", "planned", 1)] },
+  { name: "Maintenance", items: [queued("APP-211", "Analytics SDK update", "planned", 1)] },
 ] }), "--project", project]);
 for (const entry of status().inbox) if (entry.kind !== "check") { try { fx(["close", entry.id]); } catch { /* closed */ } }
 
-fx(["agent", "start", "architect"]);
-const architect = await until(() => JSON.parse(bb(["thread", "list", "--project", project, "--json"])).find((thread) => thread.title === "Architect")?.id);
 fx(["ask", "One customer was undercharged $16.20 by the coupon bug. What happens to orders like hers?",
   "--context", "Three orders were discounted twice before the fix, $41 in total. The fix ships today; this is only about the orders already placed.",
   "--option", "Leave them. They keep the discount and hear nothing.",
@@ -131,8 +164,9 @@ await page.locator('[data-testid^="inbox-tile"]').filter({ hasText: "Coupon appl
 await sleep(1500);
 await page.screenshot({ path: join(out, "screen-inbox.png") });
 await open("factory-lanes");
-await page.screenshot({ path: join(out, "screen-swimlanes.png") });
-// The Agents page is not captured: the echo model repeats its prompt, which is not what an agent says.
+await page.screenshot({ path: join(out, "screen-board.png") });
+await open("factory-backlog");
+await page.screenshot({ path: join(out, "screen-backlog.png") });
 await browser.close();
 writeFileSync(join(work, "demo-seeded"), new Date().toISOString());
-console.log("Wrote docs/assets/screen-inbox.png and screen-swimlanes.png");
+console.log("Wrote docs/assets/screen-inbox.png, screen-board.png and screen-backlog.png");

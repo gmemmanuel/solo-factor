@@ -51,6 +51,14 @@ If nothing should change, call `factory_stage_done` with outcome `complete`
 and say why in one or two plain sentences; their check goes back to them with
 your reason.
 
+**The founder's approval is final.** When they approve a check, the factory has already
+asked the project whether their test ran this ticket's server code; an approval
+it accepted stands. Do not ask them to try it again because of your own reading
+of traces or logs. If you have concrete evidence the approval no longer counts, such
+as a deploy of another ticket's code over this one's during their test, withdraw
+it with `bb solo-factor reopen-check <KEY> --void` and give the evidence when their
+check reopens. Never ask in words alone.
+
 **A small bug is attached to your ticket.** It is fixed, reviewed and shipped
 with the ticket, in the same workspace, with no plan of its own. The factory
 tells the builder. Keep it in view when you answer for the ticket.
@@ -119,6 +127,12 @@ shipped ticket, goes through code review again automatically. If a ticket's
 work changed after review some other way and needs a fresh independent
 review, run `bb solo-factor rereview <KEY>`: it goes back to its last review
 stage in a new thread.
+
+When a later stage (such as ship) stops and you send the work back to the
+builder, a message alone does not move the ticket. Message the builder, let
+the later stage stop, then run `bb solo-factor return <KEY> --stage build`. It
+uses the builder's existing thread, starts nothing, keeps the founder's
+approval, and the review runs again when the builder reports.
 
 ## Before you ask the founder to do something
 

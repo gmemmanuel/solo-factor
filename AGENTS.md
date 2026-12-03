@@ -1,6 +1,6 @@
 # Solo Factor
 
-A bb plugin that turns bb into a solo founder's software factory. TypeScript, bb plugin SDK. Plugin id `solo-factor`, shown in bb as **Solo Factor**; its command is `bb solo-factor`, and its pages are Inbox, Swimlanes, Agents and Factory settings. In prose, "the factory" is the thing it runs.
+A bb plugin that turns bb into a solo founder's software factory. TypeScript, bb plugin SDK. Plugin id `solo-factor`, shown in bb as **Solo Factor**; its command is `bb solo-factor`, and its pages are Inbox, Board, Backlog, Agents and Factory settings. In prose, "the factory" is the thing it runs.
 
 This repository is meant to be forked and changed by the founder who runs it, usually through their Mechanic agent. Read `LEARNINGS.md` and `docs/DECISIONS.md` before changing anything. Log each session in `docs/WORKLOG.md`.
 
@@ -12,8 +12,8 @@ A founder builds a product with a pipeline of independent agents: plan, review p
 
 - **The engine owns the flow, never the craft.** `src/` has no opinion on how to plan, review, build or ship. Stage prompts name a skill and add the reporting protocol.
 - **Skills own the process.** `skills/` holds the worker protocol, the standing agents' charters, and default process skills (`factory-plan`, `factory-build`, …). They hold no project specifics.
-- **Scripts own enforcement.** `kit/` holds the rules that must not depend on an agent remembering them: plan lookup, review receipts, merge and dev turns, swimlane scheduling, Linear. Onboarding installs them into a project as `scripts/factory/`. When agents keep missing a written rule, the fix is a script that refuses, not a louder rule.
-- **The project owns its facts.** Commands, paths, the tracker, gates: a project's `FACTORY.md` (template in `templates/`) and `factory.config.json`, written during onboarding. A project's own skills replace any bundled process skill.
+- **Scripts own enforcement.** `kit/` holds the rules that must not depend on an agent remembering them: plan lookup, review receipts, merge and dev turns, swimlane scheduling. Onboarding installs them into a project as `scripts/factory/`. When agents keep missing a written rule, the fix is a script that refuses, not a louder rule.
+- **The project owns its facts, in two repositories.** Commands, paths and gates: the product repository's `FACTORY.md` (template in `templates/`) and `factory.config.json`, written during onboarding. Tickets, plans and decisions: the planning repository, which the plugin writes ticket files to. A project's own skills replace any bundled process skill.
 
 When something is tempting to hardcode, ask which layer it belongs to. It is almost never the engine.
 
@@ -27,9 +27,12 @@ When something is tempting to hardcode, ask which layer it belongs to. It is alm
 | `src/factory/model.ts` | Zod shapes shared by server and page |
 | `src/factory/defaults.ts` | Default roles, stages, pipelines, standing agents |
 | `src/factory/cli.ts` | `bb solo-factor …` |
+| `src/factory/tickets.ts`, `ticketStore.ts`, `ticketHub.ts`, `ticketCli.ts` | Tickets as files: the format (pure), the one writer, per-project stores, the `ticket` commands |
+| `src/app/` | The ticket pages: Backlog, the ticket panel and its markdown editor |
+| `src/factory/assess.ts`, `quota.ts` | Blinded assessment as a service; waiting out and waking usage limits |
 | `app.tsx` | The pages: inbox, swimlanes, standing agents, settings |
 | `skills/` | Shipped with the plugin: `factory` (worker protocol), charters (`factory-architect`, `-issue-owner`, `-mechanic`, `-observer`, `-deployer`, `-integrator`, `-cleaner`, `-contacts`), process (`factory-debug`, `-plan`, `-review-plan`, `-build`, `-review-code`, `-ship`, `-sequence`, `-tracker`) and `factory-onboarding` |
-| `kit/` | Zero-dependency Node scripts installed into a project as `scripts/factory/`: `plan-doc`, `plan-surfaces`, `review-receipt`, `ship-turn`, `turn`, `sequence`, `linear`, plus `install.mjs` and their `*.test.mjs` |
+| `kit/` | Zero-dependency Node scripts installed into a project as `scripts/factory/`: `plan-doc`, `plan-surfaces`, `review-receipt`, `ship-turn`, `turn`, `sequence`, `tickets` (reader), plus `install.mjs`, `planning-init.mjs` and their `*.test.mjs` |
 | `packs/` | Stack-specific skills that onboarding copies into a project (`mobile`) |
 | `templates/` | `FACTORY.md`, the project profile |
 | `tests/factory.test.ts` | Behaviour tests on the SDK's fake plugin host |
@@ -41,7 +44,7 @@ When something is tempting to hardcode, ask which layer it belongs to. It is alm
 
 - **Verify with both suites before saying a change works:** `npm run verify` (typecheck, unit tests, build) and `node scripts/live-check.mjs`. The fake host cannot catch bb's real behaviour; shipped-blocking bugs have been found only by the live check (see `LEARNINGS.md`).
 - **Add a test for every rule you add to the engine**, driven through a tool, an event, RPC, or the CLI, not by calling engine methods directly.
-- **Every rule a script enforces has a test** in `kit/*.test.mjs` (`npm run test:kit`). Scripts stay dependency-free and keep their decisions in pure exported functions, so the rules are testable without a repository, GitHub or Linear. Tests never reach a real service.
+- **Every rule a script enforces has a test** in `kit/*.test.mjs` (`npm run test:kit`). Scripts stay dependency-free and keep their decisions in pure exported functions, so the rules are testable without a repository or GitHub. Tests never reach a real service.
 - **A new bundled skill is registered in three places:** its folder in `skills/`, the skill lists in `server.ts`, and `agentSkillIds` in the test harness. A test checks every default stage prompt names a skill that ships.
 - **Use public SDK surfaces only.** No bb internals, no DOM scraping. `experimental_` APIs are allowed; note them in `docs/ARCHITECTURE.md`.
 - **Reuse bb before building.** bb ships a Conductor-style sidebar, a thread concurrency limit, scheduled automations, push notifications, and PR status. Check the marketplace before adding a surface.

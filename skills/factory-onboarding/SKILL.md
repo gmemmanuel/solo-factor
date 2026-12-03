@@ -14,12 +14,31 @@ them instead of one they must fit.
 The Mechanic normally runs this. Any standing agent may, if it is the one the
 founder started first.
 
-**The result is four things in the project:** `FACTORY.md`, the profile
-agents read; `factory.config.json`, the same facts for the scripts;
+## Three repositories
+
+The factory assumes three repositories, each with one job. Say so early,
+because the founder may have only the second:
+
+| Repository | Holds | History is |
+|---|---|---|
+| **The factory** (the founder's clone of Solo Factor) | The plugin, the skills and the scripts. Changed when the founder wants the factory to work differently | How the factory evolved |
+| **The product** (their app) | Code, tests, `FACTORY.md`, `factory.config.json`, `scripts/factory/` | What shipped |
+| **Planning** | Tickets, each ticket's plan and reviews, decisions, product documents | What was decided and why |
+
+Planning is separate on purpose. Tickets and plans change many times a day,
+by many agents at once, on one shared branch; code changes on branches, one
+reviewed pull request at a time. Mixed into one repository, plan edits
+flood the product's history and a review recorded in a plan changes the
+commit it reviewed. If the project has no planning repository, you create
+one in Step 5.
+
+**The result of onboarding** is a planning repository the factory writes
+tickets to, and four things in the product repository: `FACTORY.md`, the
+profile agents read; `factory.config.json`, the same facts for the scripts;
 `scripts/factory/`, the scripts that enforce the pipeline's rules; and a
 short setup list of what the project still lacks, which you then build.
 Plus the decisions only the founder can make. Do not start the pipeline on
-real work until the first three exist.
+real work until all of that exists.
 
 ## How to behave
 
@@ -72,10 +91,11 @@ nothing; "none found" is a finding.
 5. **Branch and merge habits.** Read the last fifty commits and a few merged
    pull requests: branch naming, squash or merge, who merges, how commit
    messages look, whether pull requests carry a ticket key.
-6. **Tracker.** Ticket keys in commits and branches, a tracker CLI or API
-   script in the repository, credentials an agent can already use. The
-   factory works with Linear, or with no tracker; for Linear, find the team
-   key and how an agent session gets the API key without printing it.
+6. **Tickets today.** Where work is tracked now (an outside tracker, GitHub
+   issues, a markdown file, nowhere), the key format in commits and
+   branches, and how much is open. The factory keeps tickets itself, as
+   files in the planning repository; open work elsewhere will need moving
+   in, which the founder decides in Step 4.
 7. **Plans, decisions, learnings.** Any plan or design documents, an ADR or
    decision log, a `LEARNINGS.md`. Where they live and whether they are
    current.
@@ -103,7 +123,7 @@ and say why in one line.
 | Review code | `factory-review-code` | a review checklist or skill |
 | Ship | `factory-ship` | a release or pull-request skill, merge automation |
 | Swimlanes | `factory-sequence` and `scripts/factory/sequence.mjs` | usually none |
-| Tickets | `factory-tracker` and `scripts/factory/linear.mjs` | a tracker script or connector |
+| Tickets | The factory's own (Backlog and Board pages, `factory-tracker`) | an outside tracker to migrate from |
 | Deploy | none: the Deployer needs the project's own runbook | deploy scripts, a release skill |
 | Dependencies | none: the Integrator needs a method | Renovate, Dependabot, an update skill |
 | Their own enforcement scripts | `scripts/factory/` | merge queues, branch protection, a plan or review check |
@@ -134,6 +154,10 @@ Rules for the decision:
 Put these in the inbox. Recommend an answer for each, from what you read.
 Skip any the repository already answered.
 
+0. **The three repositories.** Whether a planning repository exists, where
+   it should live, and its ticket key prefix. If work is tracked in an
+   outside tracker today, whether to move the open tickets in now
+   (recommended) or start fresh and let the old ones age out.
 1. **Models per role.** Which provider and model plays Architect, issue
    owner (plan reviewer), builder tiers, code reviewer and shipper, and
    what each falls back to on a usage limit. Recommend: strongest model on
@@ -156,39 +180,65 @@ Also ask, once, the open question: **"How have you been working with agents
 so far, and what about it costs you the most?"** Their answer is your first
 retro. Write it into your memory file.
 
-## Step 5: install the scripts and write the profile
+## Step 5: the planning repository, the scripts and the profile
 
 The factory's repository is the founder's clone (`bb plugin list` shows
-where the plugin was installed from). From the project's root, on a branch:
+where the plugin was installed from).
+
+**1. The planning repository.** If the project has none, create it beside
+the product repository and give it a private remote:
+
+```sh
+node <factory clone>/kit/planning-init.mjs ../<product>-planning
+```
+
+It makes the folder a git repository with a `Tickets/` folder, a decision
+log, a README for agents, and `sync.sh`, which commits and publishes named
+paths. If the project already has one, run the same command on it: it adds
+what is missing and overwrites nothing. Then point the factory at it, with
+the key prefix the founder wants (`APP` gives APP-1, APP-2…):
+
+```sh
+bb solo-factor tickets-config --path "<planning repo>/Tickets" --sync-command "<planning repo>/sync.sh" --prefix <PREFIX>
+```
+
+The Backlog and Board pages and the ticket tools appear once this is set.
+Prove it: file one ticket (`bb solo-factor ticket new …`), see it on the
+Backlog page, and see its commit in the planning repository.
+
+**2. The scripts.** From the product repository's root, on a branch:
 
 ```sh
 node <factory clone>/kit/install.mjs .
 ```
 
 That copies the scripts into `scripts/factory/` and writes a starter
-`factory.config.json`. Fill the config from what you found: `baseBranch`,
-`plansDir`, `keyPattern` if ticket keys are unusual, `ci.check` (the exact
-name of the required check), `merge.method`, `lanes.max` (what the founder
-chose), and `tracker` (`kind: "linear"`, `team`, `url`, the label names,
-and `keyCommand` if the key comes from a password manager's CLI). Then
-prove each script against the real project:
+`factory.config.json`. Fill the config from what you found:
+`planning.repo` (the path to the planning repository; relative paths are
+read from the main checkout, so worktrees agree), `baseBranch`,
+`keyPattern` if ticket keys are unusual, `ci.check` (the exact name of the
+required check), `merge.method`, and `lanes.max` (what the founder chose).
+Then prove each script against the real project:
 
 ```sh
-node scripts/factory/plan-doc.mjs --plan-dir      # prints a directory that exists
+node scripts/factory/plan-doc.mjs --tickets-dir   # prints the Tickets folder, which exists
 node scripts/factory/turn.mjs status
 node scripts/factory/ship-turn.mjs status
-node scripts/factory/linear.mjs board             # with Linear: the open tickets
-node scripts/factory/sequence.mjs collect         # the board; needs bb open
+node scripts/factory/sequence.mjs collect         # the board: the ticket you filed
 ```
 
-With Linear, create the labels the config names ("Plan written", "Plan
-reviewed", "Small bug", "Later") if the team lacks them. A script that
-fails here will fail a stage later: fix the config or the access now.
+A script that fails here will fail a stage later: fix the config now.
 
-Then copy `templates/FACTORY.md` to the project root and fill every section
-from Steps 2 to 4. Commands must run as written; paths must
-exist. Where something does not exist yet (no plan directory, no decision
-log), create the minimum (`docs/plans/`, an empty `LEARNINGS.md`) and say so.
+**3. Work that is open elsewhere.** If the founder chose to move open
+tickets in from another tracker, file each with `bb solo-factor ticket new`
+(keep the old key in the body), most important first, and stop using the
+old tracker for this project. Two sources of truth is the one arrangement
+that does not work.
+
+**4. The profile.** Copy `templates/FACTORY.md` to the product repository's
+root and fill every section from Steps 2 to 4. Commands must run as
+written; paths must exist. Where something does not exist yet (no decision
+log, no `LEARNINGS.md`), create the minimum and say so.
 
 Then add a short section to the project's agent instructions (`AGENTS.md`,
 or whatever they use) so agents outside the factory know it exists:

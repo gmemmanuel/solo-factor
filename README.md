@@ -12,7 +12,7 @@ you carrying them from agent to agent. Every stage is a fresh agent on the
 model you chose for that role. You are asked only for product decisions, in
 one inbox, and you try anything your users will see before it ships.
 
-It was built while shipping a real mobile app to real testers, with agents
+It was built while shipping a real, AI-native mobile app to real testers, with agents
 doing nearly all of the engineering and one person deciding what to build.
 Everything here exists because something went wrong without it.
 
@@ -26,7 +26,7 @@ Everything here exists because something went wrong without it.
 - **Swimlanes.** Tickets that would collide (same files, same deploy slot,
   one depending on another) share a lane and run one at a time. Lanes run
   side by side, up to a limit you set. Every plan declares the files it
-  will touch; a script finds the overlaps and the tracker's blockers, the
+  will touch; a script finds the overlaps and each ticket's blockers, the
   Architect judges which are real collisions, and the script refuses a
   schedule that contradicts the evidence.
 - **Rules that are scripts, not reminders.** An agent told to "make sure
@@ -34,9 +34,19 @@ Everything here exists because something went wrong without it.
   matter are scripts that refuse: which plan belongs to a branch, whether a
   review is recorded for the exact commit being shipped, whose turn it is to
   merge, whose turn it is on a shared dev resource. See [`kit/`](kit/).
-- **Linear, built in.** Agents read, file, label and close tickets through
-  one script; the scheduler reads Linear's blockers and labels. Or run with
-  no tracker at all.
+- **Tickets, built in.** No outside tracker. A Backlog page (ideas and
+  unscheduled work, by category and priority) and a Board (the swimlanes).
+  Each ticket is a folder of plain files in your planning repository, with
+  its plan and reviews beside it, edited in a rich-text panel or by agents,
+  and committed on every change. The factory closes a ticket when its ship
+  report names the merged pull request.
+- **Work that survives the night.** A stage that hits a usage limit waits
+  for the reset or moves to its backup model; a dropped connection is
+  retried; long commands run in terminals that outlive a turn; a stage that
+  is waiting on another agent says so and is checked on.
+- **Blinded assessment as a service.** `bb solo-factor assess` hands a
+  folder of packets to independent assessors the builder never talks to,
+  for judging output a test cannot.
 - **A pipeline of independent agents.** Each stage runs in its own thread,
   in the ticket's own git worktree. A reviewer never shares context with the
   author it reviews, and reviewers fix what they find instead of handing it
@@ -80,9 +90,27 @@ Six agents touch the ticket. You are needed twice. [Step through it yourself.](h
 
 The real pages, with the same sample project:
 
-| Inbox: one decision, one thing to try | Swimlanes: what runs, what waits, what merged |
+| Inbox: one decision, one thing to try | Board: what runs, what waits, what merged |
 |---|---|
-| ![The Inbox page: a decision from the Architect and a ticket waiting for the founder to try, with its before and after image and an Approve and ship button.](docs/assets/screen-inbox.png) | ![The Swimlanes page: three lanes, a ticket waiting for the founder, queued tickets with their tiers, and a merged ticket with a What changed button.](docs/assets/screen-swimlanes.png) |
+| ![The Inbox page: a decision from the Architect and a ticket waiting for the founder to try, with its before and after image and an Approve and ship button.](docs/assets/screen-inbox.png) | ![The Board page: three lanes, a ticket waiting for the founder, queued tickets that say what they wait on, and a finished ticket with a What changed button.](docs/assets/screen-board.png) |
+
+![The Backlog page: tickets not yet scheduled, in columns by category (ideas, product backlog, bugs and tech debt) and rows by priority, with a New ticket button.](docs/assets/screen-backlog.png)
+
+## Three repositories
+
+Solo Factor is opinionated about where things live:
+
+| Repository | Holds | You change it when |
+|---|---|---|
+| **The factory** (your fork of this one) | The plugin, the skills, the scripts | You want the factory to work differently |
+| **Your product** | Code, plus `FACTORY.md`, `factory.config.json` and `scripts/factory/` | A ticket ships |
+| **Planning** | Tickets, each ticket's plan and reviews, decisions, product documents | Something is decided |
+
+Planning is separate on purpose. Tickets and plans change many times a day,
+by many agents at once, on one shared branch. Code changes on branches, one
+reviewed pull request at a time. Mixed together, plan edits flood your
+product's history. The Mechanic creates the planning repository during
+setup if you do not have one.
 
 ## Quick start
 
@@ -100,7 +128,7 @@ npm install
 bb plugin install .
 ```
 
-Three pages appear in bb's navigation rail: **Inbox**, **Swimlanes** and **Agents**. Pick your project.
+Pages appear in bb's navigation rail: **Inbox**, **Board**, **Backlog** and **Agents**. Pick your project.
 
 **2. Start the Mechanic.** Agents → Mechanic → Start (or
 `bb solo-factor agent start mechanic`). Tell it:
@@ -108,8 +136,9 @@ Three pages appear in bb's navigation rail: **Inbox**, **Swimlanes** and **Agent
 > I'm new to the factory. Set it up for this project.
 
 It explains how the factory works, reads your codebase and how you already
-work with agents (your `AGENTS.md`, skills, CI, commit history), installs
-the scripts into `scripts/factory/`, and writes a
+work with agents (your `AGENTS.md`, skills, CI, commit history), creates
+the planning repository and points the ticket system at it, installs the
+scripts into `scripts/factory/`, and writes a
 [`FACTORY.md`](templates/FACTORY.md) profile in your repository: the
 commands that verify work, where plans and tickets live, what agents may do
 unasked. It tells you where your existing instructions conflict with a
@@ -129,7 +158,8 @@ make:
 | What agents may do unasked in dev | Deploy to dev, seed test accounts; never touch production |
 | Which standing agents to start | Architect and Mechanic now; Observer when there are real users |
 | How many tickets at once | 2 or 3 to start |
-| Linear, or no tracker | Linear if you already use it |
+| Where the planning repository lives, and its ticket prefix | Beside your product repository; a short prefix such as `APP` |
+| Move open tickets in from your old tracker, or start fresh | Move them in, and stop using the old one |
 | Keep your own skills or use the bundled ones, per stage | Yours where they exist and are good |
 
 **4. Start the Architect** and bring it one small, real change. It files,
@@ -174,13 +204,13 @@ them into your project; they are yours to change.
 
 | Script | What it refuses |
 |---|---|
-| `plan-doc.mjs` | Guessing which plan a branch belongs to. Exit 0 is the plan, exit 3 a verified small bug, exit 1 anything else: a missing plan is never small-bug evidence |
+| `plan-doc.mjs` | Guessing which plan a branch belongs to. Exit 0 is `plan.md` in the branch's ticket folder, exit 3 a small-bug ticket, exit 1 anything else: a missing plan is never small-bug evidence |
 | `plan-surfaces.mjs` | A plan that does not declare the files it will touch, or declares a path that cannot exist |
 | `review-receipt.mjs` | Shipping a commit no review covers. A review ends with a receipt bound to the exact commit; later changes need a recorded closeout; a blocked review never ships |
 | `ship-turn.mjs` | Two branches landing at once. One turn from "merge base" to "merged", so CI tests the tree that lands; merges itself on green |
 | `turn.mjs` | Two branches using one dev deploy slot, staging database or device at the same moment. Turns expire, so a dead session cannot block the rest |
 | `sequence.mjs` | A swimlane schedule that is stale, leaves a ticket out, reshuffles running work, or ignores a blocker or an unjudged file overlap |
-| `linear.mjs` | (helper) Tickets from an unattended thread: read, file, label, comment, close |
+| `planning-init.mjs` | (setup) Creates the planning repository: a Tickets folder, a decision log, and the `sync.sh` the factory commits with |
 
 ## For agents and scripts
 
@@ -191,6 +221,7 @@ line:
 
 ```sh
 bb solo-factor status
+bb solo-factor ticket new --type bug --title "Coupon applies twice" --priority high
 bb solo-factor enqueue APP-12 "Coupon applies twice" --lane Checkout --pipeline planned --tier 1
 bb solo-factor role ship --provider codex --model <model-id> --reasoning low
 bb solo-factor stage plan --prompt 'Use the `my-plan` skill to plan {key}: {title}.\n\n{brief}'
@@ -211,10 +242,6 @@ bb project.
 
 ## Coming soon
 
-- **Tickets inside the factory.** A ticket system on the Factory page, so a
-  project needs no tracker: tickets, their plans and their history in one
-  place, filed and moved by the same agents. It replaces Linear for anyone
-  who wants it to.
 - **A reference UI preview harness** for the mobile pack, so the founder's
   before/after image works on day one.
 - **`bb solo-factor init`**: the mechanical half of onboarding in one command.

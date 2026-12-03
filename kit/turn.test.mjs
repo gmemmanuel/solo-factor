@@ -5,7 +5,10 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { heldBy, readTurn, release, renew, tryTake } from './turn.mjs';
-import { ciState, holdsTurn, landBlocker, latestCheck, repoSlug } from './ship-turn.mjs';
+import { ciState, holdsTurn, isNetworkError, landBlocker, latestCheck, repoSlug } from './ship-turn.mjs';
+
+// Fixed clocks start at 0, long before any real boot: without this every test turn would read as pre-boot.
+process.env.FACTORY_TURN_BOOT_MS = '0';
 
 function fixture() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'factory-turn-'));
@@ -128,4 +131,20 @@ test('the repository is read from a GitHub remote in either form', () => {
   assert.equal(repoSlug('git@github.com:acme/app.git'), 'acme/app');
   assert.equal(repoSlug('https://github.com/acme/app'), 'acme/app');
   assert.equal(repoSlug('https://gitlab.com/acme/app.git'), null);
+});
+
+test('a turn written before the machine last booted is free: nothing is left to release it', () => {
+  const { dir, done } = fixture();
+  try {
+    tryTake({ dir, names: ['api'], ...A, now: 1_000 });
+    assert.equal(readTurn(dir, 'api', 500).holder, A.holder);
+    assert.equal(readTurn(dir, 'api', 2_000), null);
+  } finally { done(); }
+});
+
+test('a dropped connection is not a failed check, but an HTTP error is', () => {
+  assert.equal(isNetworkError(new TypeError('fetch failed')), true);
+  assert.equal(isNetworkError(Object.assign(new Error('x'), { cause: { code: 'ECONNRESET' } })), true);
+  assert.equal(isNetworkError(new Error('GitHub GET pulls/1 failed: 404 Not Found')), false);
+  assert.equal(isNetworkError(null), false);
 });

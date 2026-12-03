@@ -60,9 +60,8 @@ shared infrastructure.
    <!-- factory-review:v1 {"stage":"closeout","head":"[full SHA]","disposition":"closed","code_review_head":"[reviewed SHA]","agent":"[agent]","recorded_at":"[UTC time, ISO, ending in Z]"} -->
    ```
 
-   Then `review-receipt.mjs --mode ship` again, and it must pass. A commit
-   that touches only plan documents does not count as a change, so
-   committing the closeout itself never needs another one.
+   Publish the plan with the planning repository's `sync.sh`, then run
+   `review-receipt.mjs --mode ship` again. It must pass.
 3. **One outcome, one pull request.** Every planned step is done. Never open
    a pull request for a foundation or plumbing step whose value depends on
    later work.
@@ -136,13 +135,15 @@ If the profile says the founder merges, add `--no-merge`: it only waits for
 green, and you report the pull request as open and unmerged. Never merge
 any other way.
 
-After merging, with a tracker, close every ticket this branch resolved,
-riders included (`factory-tracker` skill). Then run
-`node scripts/factory/sequence.mjs refresh` so the lanes move on.
+After merging, run `node scripts/factory/sequence.mjs refresh` so the lanes
+move on. Do not close the ticket yourself: the factory closes it, and any
+small bug that rode with it, when your report names the merged pull request.
 
 ## Reporting
 
-`factory_stage_done` with `outcome: "complete"` and one or two lines: merged
-or open, the pull request, and anything the founder should know. If you
+`factory_stage_done` with `outcome: "complete"` and one or two lines that
+**name the merged pull request** as `PR #214` or by its URL: the factory
+closes the ticket only when the report does, so a pipeline that finished
+without merging never shows as shipped. Add anything the founder should know. If you
 could not merge, `blocked`, with the exact check or conflict and what you
 tried.

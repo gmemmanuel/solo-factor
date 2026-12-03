@@ -35,6 +35,7 @@ Do that work to the project's own standard. Then report exactly once:
 | You are a reviewer and the author must change something you cannot land yourself | `factory_stage_done` with `outcome: "changes_requested"` |
 | You think the founder must decide | `factory_ask_founder`, then end your turn. It goes to the ticket's issue owner first, who may answer it |
 | A question, blocker or plan problem for the ticket's issue owner | `factory_ask_owner`, then end your turn |
+| You are waiting on another agent's work (a re-review, a builder's new head, the owner's answer) | `factory_wait` with what you wait for, then end your turn. A message wakes you; finish with `factory_stage_done`, or call `factory_wait` again if still waiting |
 | You cannot proceed for another reason | `factory_stage_done` with `outcome: "blocked"` |
 
 Rules:

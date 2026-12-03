@@ -84,6 +84,17 @@ Non-obvious decisions and process knowledge for agents working on the Factory pl
 - **Vitest must be limited to `tests/`.** `.context/live/` holds a checkout of bb with its own test files.
 - **Headless Chromium from the Playwright cache takes the screenshot:** `chrome-headless-shell --headless --screenshot=… --virtual-time-budget=15000 <url>`.
 
+- **Polling git while another process commits makes the commit fail.** `git status` refreshes the index and takes `index.lock`; the plugin's vault commit then fails. In checks, poll with `GIT_OPTIONAL_LOCKS=0`. The real vault has the same contention (Obsidian Git, other agents), so ticket commits retry within seconds rather than a minute.
+- **`--project` belongs to bb on every `bb solo-factor` command.** A ticket's own project flag named `--project` silently took the bb project id as its tag. Field flags must not reuse a global flag's name.
+- **Another agent may be running its live check on the default port.** Do not stop it; set `LIVE_CHECK_PORT` to another port.
+- **CLI file paths resolve in the plugin's process, not the caller's directory.** Pass absolute paths to `bb solo-factor ticket import`.
+
+## Rich-text markdown editing
+
+- **A markdown printer never round-trips someone else's markdown.** remark (Milkdown) and prosemirror-markdown (Tiptap) both rewrite bullets, `<url>` links, rules and escapes. The ticket editor parses each top-level block on its own and writes unchanged blocks back as their source (`src/app/markdownStitch.ts`); only edited blocks are printed, in the body's own bullet and rule style.
+- **Milkdown's `syncHeadingIdPlugin` rewrites every heading's `id` after load**, so no heading compares equal to how it parsed and unchanged headings were reprinted. The editor leaves that plugin out (`commonmark.filter(...)`); anchors mean nothing in a ticket.
+- **Prove fidelity on the real corpus, not fixtures:** `TICKETS_ROUNDTRIP_DIR=<vault>/Tickets npx vitest run tests/markdownEditor.test.ts` prints counts only, so no ticket text is copied anywhere.
+
 ## Design
 
 - **The plugin owns flow, the project owns craft.** Stage prompts are one line naming a project skill. Every time process detail was tempting to add here, it already existed in the project's skills. The bundled `factory-*` process skills are the exception that proves it: they are defaults a project replaces, and they read the project's `FACTORY.md` for everything specific.

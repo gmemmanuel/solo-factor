@@ -5,7 +5,8 @@
 // report through native tools or `bb solo-factor`, and the Factory page reads and
 // writes over RPC.
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
-import { existsSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, extname, isAbsolute, join } from "node:path";
 import { z } from "zod";
@@ -24,14 +25,22 @@ import {
   configSchema,
   inboxSchema,
   itemSchema,
+  prFromReport,
 } from "./src/factory/model.js";
 import { FactoryStore } from "./src/factory/store.js";
+import { listTickets, showTicket, ticketLine } from "./src/factory/ticketCli.js";
+import { TicketHub } from "./src/factory/ticketHub.js";
+import { parsePriority, parseStatus, parseType, TicketError } from "./src/factory/ticketStore.js";
+import { CATEGORY_ID, TICKET_PRIORITIES, TICKET_STATUSES, TICKET_TYPES, planReviewed, sameGroup, templateBody, ticketSchema, type Ticket } from "./src/factory/tickets.js";
+import { liveSchema, liveTickets, pullRequestBase, ticketRowSchema } from "./src/factory/ticketView.js";
 
 const CHANGED = "factory-changed";
 const INBOX_ARRIVED = "factory-inbox-arrived";
 
 const projectRef = z.object({ projectId: z.string().min(1) });
 const entryRef = z.object({ entryId: z.string().min(1) });
+/** Turn failures that mean the connection dropped, not that the work went wrong. */
+const TRANSIENT_CATEGORIES = new Set(["connection-failed", "stream-disconnected", "overloaded", "internal", "unknown"]);
 const itemRef = z.object({ itemId: z.string().min(1) });
 
 const stateSchema = z.object({
@@ -97,7 +106,91 @@ export const rpcContract = defineRpcContract({
   checkScreenshots: { input: entryRef, output: z.array(attachmentSchema.extend({ hostId: z.string().nullable(), hostPath: z.string().nullable() })) },
   dismiss: { input: entryRef, output: inboxSchema },
   retry: { input: entryRef, output: inboxSchema },
-  approve: { input: entryRef, output: itemSchema },
+  approve: { input: entryRef.extend({ untested: z.boolean().optional() }), output: z.union([itemSchema, z.object({ needsConfirm: z.string() })]) },
+  /** The Backlog page: every ticket's fields (no bodies), what the factory is doing with each, and unreadable files. */
+  tickets: {
+    /** Done and canceled tickets (most of them) come only when asked for: the founder opened that group or is searching. */
+    input: projectRef.extend({ closed: z.boolean().default(false) }),
+    output: z.object({
+      enabled: z.boolean(),
+      tickets: z.array(ticketRowSchema),
+      /** How many done and canceled tickets there are, sent or not. */
+      closedCounts: z.record(z.string(), z.number()),
+      /** The backlog's categories, left to right. */
+      categories: z.array(z.object({ id: z.string(), label: z.string() })),
+      live: z.record(z.string(), liveSchema),
+      problems: z.array(z.object({ folder: z.string(), error: z.string() })),
+      prBase: z.string().nullable(),
+    }),
+  },
+  /** One ticket for the detail panel: the file, its plan and its mockups. */
+  ticket: {
+    input: projectRef.extend({ key: z.string().min(1).max(40) }),
+    output: z.object({
+      ticket: ticketSchema,
+      path: z.string(),
+      plan: z.string().nullable(),
+      mockups: z.array(z.object({ name: z.string(), path: z.string(), image: z.boolean() })),
+      hostId: z.string().nullable(),
+      live: liveSchema.nullable(),
+      prBase: z.string().nullable(),
+      categories: z.array(z.object({ id: z.string(), label: z.string() })),
+      /** Why the panel cannot move it off the Board (the Factory has started it), or null. */
+      hold: z.string().nullable(),
+    }),
+  },
+  /** A mockup image's bytes, for its thumbnail. */
+  ticketImage: {
+    input: projectRef.extend({ key: z.string().min(1).max(40), name: z.string().min(1).max(300) }),
+    output: z.object({ mimeType: z.string(), base64: z.string() }),
+  },
+  ticketUpdate: {
+    input: projectRef.extend({
+      key: z.string().min(1).max(40),
+      title: z.string().trim().min(1).max(300).optional(),
+      status: z.enum(TICKET_STATUSES).optional(),
+      shelf: z.string().regex(CATEGORY_ID).nullable().optional(),
+      priority: z.enum(TICKET_PRIORITIES).optional(),
+      type: z.enum(TICKET_TYPES).optional(),
+      project: z.string().max(120).nullable().optional(),
+      /** The whole new body above Activity, from the panel's editor. */
+      body: z.string().max(32000).optional(),
+      /** The body the editor opened with: a save is refused if the file's body changed since. */
+      expectedBody: z.string().max(32000).optional(),
+    }),
+    output: ticketRowSchema,
+  },
+  /** The founder's New ticket form on the Backlog: filed through the ticket store, signed "Founder". */
+  ticketCreate: {
+    input: projectRef.extend({
+      type: z.enum(TICKET_TYPES),
+      title: z.string().trim().min(1).max(300),
+      priority: z.enum(TICKET_PRIORITIES),
+      status: z.enum(["backlog", "filed", "later"]),
+      shelf: z.string().regex(CATEGORY_ID).nullable(),
+      project: z.string().max(120).nullable(),
+      productImpact: z.string().max(16000),
+      definitionOfDone: z.string().max(16000),
+      details: z.string().max(16000),
+    }),
+    output: ticketRowSchema,
+  },
+  /**
+   * The founder's drag: put a ticket before or after another (taking that
+   * ticket's status and priority when it is in another group), or one step up
+   * or down, or to the top or bottom of its group.
+   */
+  ticketMove: {
+    input: projectRef.extend({
+      key: z.string().min(1).max(40),
+      before: z.string().max(40).optional(),
+      after: z.string().max(40).optional(),
+      move: z.enum(["up", "down", "top", "bottom"]).optional(),
+      /** Dropped on a backlog cell's empty space: the backlog, that category and priority, last in its group. */
+      into: z.object({ priority: z.enum(TICKET_PRIORITIES), shelf: z.string().regex(CATEGORY_ID) }).optional(),
+    }),
+    output: ticketRowSchema,
+  },
   startAgent: { input: projectRef.extend({ agentId: z.string() }), output: agentStateSchema },
   rotateAgent: { input: projectRef.extend({ agentId: z.string() }), output: agentStateSchema },
 });
@@ -190,16 +283,68 @@ export default async function plugin(bb: BbPluginApi) {
       if (request.target.type === "main-checkout") void nameWorkspace(thread.id, "Agents", false);
       return { threadId: thread.id, environmentId: thread.environmentId };
     },
-    async send(threadId, text, senderThreadId, attachments = []) {
+    async send(threadId, text, senderThreadId, attachments = [], sendAt) {
       await bb.sdk.threads.send({
         threadId,
         mode: "auto",
         input: [{ type: "text", text, mentions: [] }, ...attachments],
         ...(senderThreadId === undefined ? {} : { senderThreadId }),
+        ...(sendAt === undefined ? {} : { sendAt }),
       });
     },
     async retry(threadId) {
       await bb.sdk.threads.retry({ threadId, reason: "Retried from the Factory inbox" });
+    },
+    threadInfo: (threadId) => bb.sdk.threads.get({ threadId }),
+    async threadModel(threadId) {
+      return (await bb.sdk.threads.defaultExecutionOptions({ threadId }))?.model ?? null;
+    },
+    async quotaFailureDetail(threadId, requestId) {
+      const [request] = await bb.sdk.threads.events.list({ threadId, types: ["client/turn/requested"], order: "desc", limit: "1" });
+      if (request?.type !== "client/turn/requested" || request.data.requestId !== requestId) return null;
+      const [error] = await bb.sdk.threads.events.list({ threadId, types: ["provider/error"], afterSeq: String(request.seq), order: "desc", limit: "1" });
+      return error?.type === "provider/error" && error.data.errorInfo?.category === "rate-limit" ? error.data.detail ?? error.data.message : null;
+    },
+    async scheduleQuotaRetry(wait) {
+      try {
+        const outcome = await bb.sdk.threads.retry({
+          threadId: wait.threadId, turnRequestId: wait.requestId,
+          sendAt: wait.resetsAt === null ? undefined : wait.resetsAt + 30_000,
+          reason: "Resume after the subscription limit resets",
+        });
+        return outcome.delivery === "queued" ? outcome.queuedMessageId : null;
+      } catch (error) {
+        const queued = await bb.sdk.threads.queue.list({ threadId: wait.threadId });
+        const sameRetry = queued.find((entry) =>
+          entry.payload.kind === "retry" && entry.payload.retryOfTurnRequestId === wait.requestId);
+        if (sameRetry === undefined) throw error;
+        return sameRetry.id;
+      }
+    },
+    async wakeQuotaRetry(wait) {
+      const { threadId, queuedMessageId } = wait;
+      // Release the old Claude process so the retry starts with the new login.
+      await bb.sdk.threads.stop({ threadId });
+      const queued = queuedMessageId === null ? [] : await bb.sdk.threads.queuedMessages.list({ threadId });
+      if (queuedMessageId !== null && queued.some((entry) => entry.id === queuedMessageId)) {
+        await bb.sdk.threads.queuedMessages.send({ threadId, queuedMessageId, mode: "auto" });
+        return;
+      }
+      await bb.sdk.threads.retry({ threadId, turnRequestId: wait.requestId, reason: "Resume after Claude account switch" });
+    },
+    async cancelQuotaRetry(wait) {
+      if (wait.queuedMessageId === null) return;
+      const { threadId, queuedMessageId } = wait;
+      const queued = await bb.sdk.threads.queuedMessages.list({ threadId });
+      if (queued.some((entry) => entry.id === queuedMessageId)) {
+        await bb.sdk.threads.queuedMessages.delete({ threadId, queuedMessageId });
+      }
+    },
+    async setAgentBinding(threadId, projectId, agentId) {
+      await bb.sdk.threads.updatePluginMetadata({ threadId, set: { binding: { kind: "agent", projectId, agentId } } });
+    },
+    async clearAgentBinding(threadId) {
+      await bb.sdk.threads.updatePluginMetadata({ threadId, remove: ["binding"] });
     },
     async switchModel(threadId, model, reasoningLevel) {
       await bb.sdk.threads.update({
@@ -213,6 +358,9 @@ export default async function plugin(bb: BbPluginApi) {
       if (!environment.isWorktree) return false;
       await bb.sdk.environments.archiveThreads({ environmentId });
       return true;
+    },
+    async archiveThread(threadId) {
+      await bb.sdk.threads.archive({ threadId });
     },
     async environmentOf(threadId) {
       return (await bb.sdk.threads.get({ threadId })).environmentId;
@@ -266,9 +414,187 @@ export default async function plugin(bb: BbPluginApi) {
       }
     },
     log: (message) => bb.log.info(message),
+    later: (ms, fn) => {
+      const timer = setTimeout(fn, ms);
+      (timer as { unref?: () => void }).unref?.();
+    },
+    ticketStates(projectId, keys) {
+      if (!tickets.enabled(projectId)) return null;
+      const wanted = new Set(keys.map((key) => key.toUpperCase()));
+      const states: Record<string, string> = {};
+      for (const ticket of tickets.forProject(projectId).list().tickets) {
+        if (!wanted.has(ticket.key)) continue;
+        states[ticket.key] = ticket.status === "done" ? "done" : ticket.status === "canceled" ? "cancelled" : "open";
+      }
+      return states;
+    },
+    ticketFacts(projectId, key) {
+      if (!tickets.enabled(projectId)) return null;
+      const ticketStore = tickets.forProject(projectId);
+      const ticket = ticketStore.get(key);
+      if (ticket === null) return null;
+      const openBlockers = ticket.blocked_by.filter((blocker) => {
+        const status = ticketStore.get(blocker)?.status;
+        return status !== "done" && status !== "canceled";
+      });
+      return { openBlockers, planReviewed: planReviewed(ticketStore.plan(key)) };
+    },
+    async ticketsShipped(projectId, keys, summary) {
+      if (!tickets.enabled(projectId)) return;
+      const ticketStore = tickets.forProject(projectId);
+      // The ship stage's report names the pull request it merged. A pipeline
+      // that finished without one did not ship: one ticket's small-bug pipeline
+      // ended at its fix stage with the fix pushed and unmerged, and was closed
+      //. Such a ticket stays open with a note instead.
+      const pr = Number(prFromReport(summary) ?? NaN);
+      for (const key of keys) {
+        const ticket = ticketStore.get(key);
+        if (ticket === null || ticket.status === "done" || ticket.status === "canceled") continue;
+        if (!Number.isInteger(pr)) {
+          await ticketStore.note(key, "The Factory pipeline finished, but its last report names no pull request, so this ticket stays open until it is merged.", "Factory");
+          continue;
+        }
+        await ticketStore.update(key, { status: "done", ...(ticket.pr === null ? { pr } : {}) }, "Factory");
+      }
+    },
+    async startBackground(threadId, command, title) {
+      const terminal = await bb.sdk.terminals.create({
+        scope: { kind: "thread", threadId },
+        cols: 160,
+        rows: 40,
+        title,
+        start: { mode: "command", command },
+      });
+      return terminal.id;
+    },
+    async backgroundStatus(terminalId) {
+      const output = await bb.sdk.terminals.output({ terminalId, tailBytes: 4000 }).catch(() => null);
+      if (output === null) return null;
+      const text = output.chunks.map((chunk) => Buffer.from(chunk.dataBase64, "base64").toString("utf8")).join("");
+      // eslint-disable-next-line no-control-regex
+      const tail = text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "").split("\n").filter((line) => line.trim() !== "").slice(-15).join("\n");
+      return { running: output.status === "running" || output.status === "starting", exitCode: output.exitCode, tail };
+    },
+    async projectRoot(projectId) {
+      const project = (await bb.sdk.projects.list()).find((candidate) => candidate.id === projectId) as
+        | { sources?: { path?: string; isDefault?: boolean }[] }
+        | undefined;
+      const sources = project?.sources ?? [];
+      return (sources.find((source) => source.isDefault === true) ?? sources[0])?.path ?? null;
+    },
+    async fileLines(path) {
+      try {
+        const text = await readFile(path, "utf8");
+        return text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+      } catch {
+        return null;
+      }
+    },
+    async trackerStates(projectId, command, keys) {
+      const project = (await bb.sdk.projects.list()).find((candidate) => candidate.id === projectId) as
+        | { sources?: { path?: string }[] }
+        | undefined;
+      const cwd = project?.sources?.find((source) => typeof source.path === "string")?.path ?? "";
+      if (cwd === "") return {};
+      return new Promise((resolve) => {
+        execFile("/bin/sh", ["-c", `${command} "$@"`, "tracker", ...keys], { cwd, timeout: 60_000, maxBuffer: 1 << 20 }, (error, stdout) => {
+          if (error) {
+            bb.log.warn(`tracker states: ${messageOf(error)}`);
+            return resolve({});
+          }
+          try {
+            const parsed: unknown = JSON.parse(String(stdout));
+            resolve(parsed !== null && typeof parsed === "object" ? (parsed as Record<string, string>) : {});
+          } catch {
+            bb.log.warn("tracker states: the command did not print JSON");
+            resolve({});
+          }
+        });
+      });
+    },
   };
 
+  effects.verifyCheck = async (projectId, command, { key, threadId, since }) => {
+    const approve = (why: string) => {
+      bb.log.warn(`check verify for ${key} skipped (approved anyway): ${why}`);
+      return { refused: null };
+    };
+    try {
+      const project = (await bb.sdk.projects.list()).find((candidate) => candidate.id === projectId) as
+        | { sources?: { path?: string; isDefault?: boolean }[] }
+        | undefined;
+      const sources = project?.sources ?? [];
+      const cwd = (sources.find((source) => source.isDefault === true) ?? sources[0])?.path ?? "";
+      const environmentId = (await bb.sdk.threads.get({ threadId })).environmentId;
+      const checkout = environmentId === null ? null : (await bb.sdk.environments.get({ environmentId })).path;
+      if (cwd === "" || checkout === null || checkout === undefined) return approve("no checkout");
+      const args = ["--checkout", checkout, "--since", new Date(since).toISOString(), "--key", key];
+      return await new Promise((resolve) => {
+        execFile("/bin/sh", ["-c", `${command} "$@"`, "verify", ...args], { cwd, timeout: 60_000, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
+          if (error === null) return resolve({ refused: null });
+          // Exit 4: they seem not to have tried this build; ask them before approving.
+          if ((error as { code?: unknown }).code === 4) {
+            return resolve({ refused: null, confirm: String(stdout).trim() || "You have not tried this build since its check arrived." });
+          }
+          if ((error as { code?: unknown }).code === 3) {
+            return resolve({ refused: String(stdout).trim() || "Dev was not running this ticket's server code while you tested. Tap Run again, retest, then approve." });
+          }
+          resolve(approve(String(stderr).trim().split("\n").pop() || messageOf(error)));
+        });
+      });
+    } catch (error) {
+      return approve(messageOf(error));
+    }
+  };
   const engine = new FactoryEngine(store, effects);
+  // A ticket write refreshes open pages; an import writes a thousand at once, so changes are gathered.
+  let ticketsChangedTimer: ReturnType<typeof setTimeout> | null = null;
+  const ticketsChanged = () => {
+    if (ticketsChangedTimer !== null) return;
+    ticketsChangedTimer = setTimeout(() => {
+      ticketsChangedTimer = null;
+      effects.changed();
+    }, 150);
+    (ticketsChangedTimer as { unref?: () => void }).unref?.();
+  };
+  const tickets = new TicketHub(
+    store,
+    (message) => bb.log.warn(message),
+    process.env.SOLO_FACTOR_TICKET_SYNC_MS === undefined ? undefined : Number(process.env.SOLO_FACTOR_TICKET_SYNC_MS),
+    ticketsChanged,
+  );
+  /** Pull request links: the project's GitHub remote. */
+  async function prBaseFor(projectId: string): Promise<string | null> {
+    const project = (await bb.sdk.projects.list().catch(() => [])).find((candidate) => candidate.id === projectId) as { gitRemoteUrl?: string | null } | undefined;
+    return pullRequestBase(project?.gitRemoteUrl);
+  }
+  const rowOf = ({ body: _body, activity: _activity, ...row }: Ticket) => row;
+  // Statuses that take a ticket off the Board; a waiting factory item leaves its lane with it (founder).
+  const OFF_BOARD: ReadonlySet<string> = new Set(["backlog", "later", "done", "canceled"]);
+  const refuseHeld = (projectId: string, key: string) => {
+    const hold = engine.boardHold(projectId, key);
+    if (hold !== null) throw new TicketError(hold);
+  };
+  const MOCKUP_IMAGES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml" };
+  /** Files under a ticket's `mockups/` folder, one level of subfolders deep. */
+  function mockupsOf(folder: string): { name: string; path: string; image: boolean }[] {
+    const root = join(folder, "mockups");
+    if (!existsSync(root)) return [];
+    const found: { name: string; path: string; image: boolean }[] = [];
+    const walk = (dir: string, prefix: string, depth: number) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (entry.name.startsWith(".")) continue;
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (depth < 2) walk(path, `${prefix}${entry.name}/`, depth + 1);
+        } else if (/\.(html?|png|jpe?g|webp|gif|svg|md)$/i.test(entry.name)) {
+          found.push({ name: `${prefix}${entry.name}`, path, image: MOCKUP_IMAGES[extname(entry.name).toLowerCase()] !== undefined });
+        }
+      }
+    };
+    walk(root, "", 0);
+    return found.slice(0, 60);
+  }
 
   // ------------------------------------------------------------ thread events
 
@@ -277,17 +603,68 @@ export default async function plugin(bb: BbPluginApi) {
   };
   bb.events.on("thread.idle", ({ thread, lastAssistantText }) => {
     guard("idle", async () => {
+      // bb wakes an idle thread when its background command or agent finishes.
+      const waiting = thread as { activeBackgroundAgentCount?: number; activeBackgroundCommandCount?: number };
+      const hasBackgroundWork = (waiting.activeBackgroundAgentCount ?? 0) + (waiting.activeBackgroundCommandCount ?? 0) > 0;
+      if (!hasBackgroundWork && await engine.onAssessorIdle(thread.id)) return;
       await engine.reconcileInteractions();
       await engine.onAgentIdle(thread.id);
       await engine.markResting(thread.id);
-      // A thread that ended its turn to wait on its own background command or
-      // agent (a long test run, say) has not stopped: bb wakes it when that
-      // finishes. Reminding it, then calling it stalled, is noise.
-      const waiting = thread as { activeBackgroundAgentCount?: number; activeBackgroundCommandCount?: number };
-      if ((waiting.activeBackgroundAgentCount ?? 0) + (waiting.activeBackgroundCommandCount ?? 0) > 0) return;
+      if (hasBackgroundWork) return;
       await engine.onIdle(thread.id, lastAssistantText);
     });
   });
+  // The tracker is where tickets are cancelled or merged outside the factory;
+  // every few minutes the factory asks it about open tickets (followTracker).
+  const followTracker = (): void =>
+    guard("tracker", async () => {
+      for (const project of await bb.sdk.projects.list()) {
+        for (const line of await engine.followTracker(project.id)) bb.log.info(line);
+        for (const line of await engine.checkStaleWaits(project.id)) bb.log.info(line);
+      }
+    });
+  {
+    const minutes = Number(process.env.SOLO_FACTOR_TRACKER_MINUTES ?? 10);
+    const first = setTimeout(followTracker, 60_000);
+    (first as { unref?: () => void }).unref?.();
+    const every = setInterval(followTracker, Math.max(1, minutes) * 60_000);
+    (every as { unref?: () => void }).unref?.();
+  }
+
+  // Background commands the factory runs for stages: wake a stage when its command exits.
+  {
+    const everyBackground = setInterval(
+      () =>
+        guard("background", async () => {
+          for (const project of await bb.sdk.projects.list()) {
+            for (const line of await engine.checkBackground(project.id)) bb.log.info(line);
+          }
+        }),
+      Number(process.env.SOLO_FACTOR_BACKGROUND_POLL_MS ?? 30_000),
+    );
+    (everyBackground as { unref?: () => void }).unref?.();
+  }
+
+  // After a restart, a stage whose turn was cut off raises no idle event and
+  // would sit "working" forever. Once bb is up, treat each such thread as
+  // having stopped: the factory reminds it to continue, and the usual stall
+  // path (owner, then founder) covers one that cannot.
+  const resumeAfterRestart = (): void =>
+    guard("resume", async () => {
+      // A new version of the scheduling rules (or a restart) starts whatever the
+      // lanes now allow, rather than waiting for the next ticket event.
+      for (const project of await bb.sdk.projects.list()) await engine.schedule(project.id);
+      for (const threadId of engine.workingThreads()) {
+        const status = (await bb.sdk.threads.get({ threadId }).catch(() => null))?.status;
+        if (status === undefined || status === "active") continue;
+        await engine.markResting(threadId);
+        await engine.onIdle(threadId, null);
+      }
+    });
+  {
+    const timer = setTimeout(resumeAfterRestart, process.env.SOLO_FACTOR_RESUME_DELAY_MS === undefined ? 35_000 : Number(process.env.SOLO_FACTOR_RESUME_DELAY_MS));
+    (timer as { unref?: () => void }).unref?.();
+  }
   bb.events.on("thread.active", ({ thread }) => {
     guard("active", async () => {
       await engine.onActive(thread.id);
@@ -305,19 +682,39 @@ export default async function plugin(bb: BbPluginApi) {
       if (unbriefed) await engine.briefOwner(thread.id);
     });
   });
+  // Turns that failed because the connection dropped, by thread, from turn.failed.
+  const droppedTurns = new Map<string, number>();
+  const limitDecisions = new Map<string, Promise<boolean>>();
   bb.events.on("thread.failed", ({ thread, error }) => {
-    guard("failed", () => engine.onFailed(thread.id, error));
+    guard("failed", async () => {
+      // A turn cut off because the host went away (a restart) is resumed, not failed.
+      if (/interrupted/i.test(error ?? "") && (await engine.onInterrupted(thread.id))) return;
+      // turn.failed carries the category; give it a moment to arrive.
+      await new Promise((resolve) => setTimeout(resolve, Number(process.env.SOLO_FACTOR_FAILED_SETTLE_MS ?? 1_000)));
+      const limit = limitDecisions.get(thread.id);
+      limitDecisions.delete(thread.id);
+      if (limit !== undefined && await limit) return;
+      const dropped = Date.now() - (droppedTurns.get(thread.id) ?? 0) < 120_000;
+      droppedTurns.delete(thread.id);
+      if (dropped && (await engine.onTransientFailure(thread.id))) return;
+      await engine.onFailed(thread.id, error);
+    });
   });
   // A usage limit on a role's first-choice model: carry on with its fallback.
   bb.events.on("turn.failed", (event) => {
     const category = event.errorInfo?.category;
+    if (category !== undefined && TRANSIENT_CATEGORIES.has(category)) droppedTurns.set(event.threadId, Date.now());
     if (category !== "rate-limit" && category !== "billing" && category !== "budget-exceeded") return;
-    const resets = (event.rateLimits?.windows ?? [])
-      .map((window) => window.resetsAtMs)
-      .filter((value): value is number => typeof value === "number");
-    guard("limit", async () => {
-      await engine.onLimit(event.threadId, resets.length === 0 ? null : Math.max(...resets));
+    const decision = engine.onLimit(event).catch((error) => {
+      bb.log.warn(`[limit] ${String(error)}`);
+      return false;
     });
+    limitDecisions.set(event.threadId, decision);
+    // Some providers report only a failed turn, with no thread.failed event.
+    const cleanup = setTimeout(() => {
+      if (limitDecisions.get(event.threadId) === decision) limitDecisions.delete(event.threadId);
+    }, 120_000);
+    (cleanup as { unref?: () => void }).unref?.();
   });
   // Every message the founder types, including one bb slips into a running
   // turn (which raises no thread.active and no message.dispatched), answers
@@ -392,7 +789,7 @@ const toolResult = async (work: () => Promise<string>) => {
     try {
       return await work();
     } catch (error) {
-      if (error instanceof FactoryError) {
+      if (error instanceof FactoryError || error instanceof TicketError) {
         return { content: [{ type: "text" as const, text: error.message }], isError: true };
       }
       throw error;
@@ -553,6 +950,39 @@ const toolResult = async (work: () => Promise<string>) => {
   });
 
   bb.agents.registerTool({
+    name: "factory_assess",
+    description:
+      "Get independent, blinded verdicts on a folder of judging packets. Never judge your own packets and never start an assessor yourself: the factory copies README.md (the assessor brief) and every packet without a verdict to a folder of their own, starts a fresh assessor there with no other access, and copies its verdicts into <packets_dir>/verdicts/ when it finishes. You get a message here when they are in, or if the assessor pauses or fails. Do not open the assessor's folder or thread.",
+    presentation: { label: { pending: "Asking an independent assessor", completed: "Asked an independent assessor" } },
+    parameters: z.object({ packets_dir: z.string().min(1).max(1000).describe("Absolute path to the packets directory: README.md plus one .md per packet.") }),
+    execute: ({ packets_dir }, { threadId, projectId }) => toolResult(() => engine.assess(projectId, threadId, packets_dir)),
+  });
+
+  bb.agents.registerTool({
+    name: "factory_background",
+    description:
+      "Stage threads: run a long command (a live QA run, a deploy, waiting on CI) in a factory terminal that keeps going after your turn ends, then end your turn. When it exits, this thread gets a message with the exit code and the last output lines. Never run long jobs in the background yourself: they stop when your turn ends and nothing wakes you.",
+    presentation: { label: { pending: "Starting a background command", completed: "Started a background command" } },
+    parameters: z.object({
+      command: z.string().min(1).max(2000).describe("The shell command, run from your workspace."),
+      expected_minutes: z.number().int().positive().max(600).optional().describe("Roughly how long it takes."),
+    }),
+    execute: ({ command, expected_minutes }, { threadId }) => toolResult(() => engine.background(threadId, command, expected_minutes ?? null)),
+  });
+
+  bb.agents.registerTool({
+    name: "factory_wait",
+    description:
+      "Stage threads: say you are waiting on another agent before ending your turn without finishing, for example a re-review the owner started or a builder's new head. The factory then does not treat your quiet as a stall. A message to your thread wakes you; call it again if you are still waiting.",
+    presentation: { label: { pending: "Marking the stage as waiting", completed: "Marked the stage as waiting" } },
+    parameters: z.object({
+      reason: z.string().min(1).max(300).describe('What you are waiting for and from whom, e.g. "code review of the F/G delta, started by the owner".'),
+      expected_minutes: z.number().int().positive().max(600).optional().describe("Roughly how long until it should be done; the factory checks on you ten minutes after that."),
+    }),
+    execute: ({ reason, expected_minutes }, { threadId }) => toolResult(() => engine.wait(threadId, reason, expected_minutes ?? null)),
+  });
+
+  bb.agents.registerTool({
     name: "factory_ticket_note",
     description:
       "Issue owner only: replace your short note on this ticket. Keep in it what the founder decided, what is still open, and where the work stands. The factory sends it back to you with everything it hands you, so it survives a long thread.",
@@ -617,19 +1047,154 @@ const toolResult = async (work: () => Promise<string>) => {
     execute: async (_input, { projectId }) => formatStatus(store, projectId),
   });
 
+  // ------------------------------------------------------------ ticket tools
+  //
+  // The project's tickets, as files in its tickets folder (founder).
+  // Same operations as `bb solo-factor ticket …`.
+
+  bb.agents.registerTool({
+    name: "factory_ticket_new",
+    description:
+      "File a new ticket in this project's tracker and get its key. One product outcome per ticket. Write the product impact and definition of done in plain language for the founder.",
+    presentation: { label: { pending: "Filing a ticket", completed: "Filed a ticket" } },
+    parameters: z.object({
+      type: z.enum(TICKET_TYPES),
+      title: z.string().min(1).max(300).describe("The outcome in plain words."),
+      priority: z.enum(TICKET_PRIORITIES),
+      status: z.enum(["filed", "backlog", "later"]).optional().describe("Default filed: ready to plan or build. backlog: kept for later consideration. later: parked by the founder."),
+      category: z.string().regex(CATEGORY_ID).optional().describe("Required for status backlog: the backlog category, one of the project's (such as ideas, product, bugs; bb solo-factor config lists backlogCategories)."),
+      project: z.string().max(120).optional().describe("The workstream it belongs to, shown as a tag."),
+      blocked_by: z.array(z.string().min(1).max(40)).max(20).optional().describe("Keys of tickets that must land first."),
+      product_impact: z.string().max(8000).optional().describe("Today / After / Why, for the founder."),
+      definition_of_done: z.string().max(8000).optional(),
+      details: z.string().max(16000).optional().describe("Root cause, evidence, anything else."),
+    }),
+    execute: (input, { threadId, projectId }) =>
+      toolResult(async () => {
+        const ticket = await tickets.forProject(projectId).create(
+          {
+            type: input.type,
+            title: input.title,
+            priority: input.priority,
+            status: input.status,
+            shelf: input.category ?? null,
+            project: input.project ?? null,
+            blockedBy: input.blocked_by ?? [],
+            body: templateBody({ productImpact: input.product_impact, definitionOfDone: input.definition_of_done, details: input.details }),
+          },
+          engine.actorName(threadId),
+        );
+        return `Filed ${ticket.key}: ${ticket.title}`;
+      }),
+  });
+
+  bb.agents.registerTool({
+    name: "factory_ticket_read",
+    description:
+      "Read this project's tickets. With a key, the whole ticket (fields, body, activity) and its file path. Without one, a list: open tickets by default, or those with the statuses and types you name.",
+    presentation: { label: { pending: "Reading tickets", completed: "Read tickets" } },
+    parameters: z.object({
+      key: z.string().max(40).optional(),
+      statuses: z.array(z.enum(TICKET_STATUSES)).optional(),
+      types: z.array(z.enum(TICKET_TYPES)).optional(),
+      all: z.boolean().optional().describe("Include done and canceled tickets in a list."),
+    }),
+    execute: (input, { projectId }) =>
+      toolResult(async () => {
+        const ticketStore = tickets.forProject(projectId);
+        if (input.key !== undefined && input.key.trim() !== "") {
+          const ticket = ticketStore.get(input.key);
+          if (ticket === null) throw new TicketError(`No ticket ${input.key.trim().toUpperCase()}.`);
+          return showTicket(ticketStore, ticket);
+        }
+        const list = listTickets(ticketStore, { statuses: input.statuses, types: input.types, all: input.all });
+        return list.length === 0 ? "No tickets match." : list.map(ticketLine).join("\n");
+      }),
+  });
+
+  bb.agents.registerTool({
+    name: "factory_ticket_update",
+    description:
+      "Change a ticket: its status, priority, type, project, title, branch, pull request, duplicate or body; add or remove blockers; or move it in its backlog group (before or after another ticket of the same status and priority, or to the top or bottom). Each change is recorded in the ticket's activity. In progress is not a status: the factory shows it while the ticket is worked.",
+    presentation: { label: { pending: "Updating a ticket", completed: "Updated a ticket" } },
+    parameters: z.object({
+      key: z.string().min(1).max(40),
+      status: z.enum(TICKET_STATUSES).optional(),
+      category: z.string().regex(CATEGORY_ID).nullable().optional().describe("The backlog category, one of the project's; required when the status is backlog."),
+      priority: z.enum(TICKET_PRIORITIES).optional(),
+      type: z.enum(TICKET_TYPES).optional(),
+      title: z.string().min(1).max(300).optional(),
+      project: z.string().max(120).nullable().optional().describe("null removes it."),
+      branch: z.string().max(200).nullable().optional(),
+      pr: z.number().int().positive().nullable().optional(),
+      duplicate_of: z.string().max(40).nullable().optional().describe("Marks it canceled as a duplicate of that ticket."),
+      body: z.string().max(32000).optional().describe("The whole new body above Activity (Product impact, Definition of done, Details). Read the ticket first: this replaces the old body."),
+      block_on: z.array(z.string().min(1).max(40)).max(20).optional().describe("Keys this ticket must now wait for."),
+      unblock_from: z.array(z.string().min(1).max(40)).max(20).optional(),
+      move: z.enum(["top", "bottom"]).optional(),
+      before: z.string().max(40).optional(),
+      after: z.string().max(40).optional(),
+    }),
+    execute: (input, { threadId, projectId }) =>
+      toolResult(async () => {
+        const ticketStore = tickets.forProject(projectId);
+        const who = engine.actorName(threadId, input.key);
+        const patch = {
+          ...(input.status === undefined ? {} : { status: parseStatus(input.status)! }),
+          ...(input.category === undefined ? {} : { shelf: input.category }),
+          ...(input.priority === undefined ? {} : { priority: parsePriority(input.priority)! }),
+          ...(input.type === undefined ? {} : { type: parseType(input.type)! }),
+          ...(input.title === undefined ? {} : { title: input.title }),
+          ...(input.project === undefined ? {} : { project: input.project }),
+          ...(input.branch === undefined ? {} : { branch: input.branch }),
+          ...(input.pr === undefined ? {} : { pr: input.pr }),
+          ...(input.duplicate_of === undefined ? {} : { duplicateOf: input.duplicate_of }),
+          ...(input.body === undefined ? {} : { body: input.body }),
+        };
+        let ticket = Object.keys(patch).length > 0 ? await ticketStore.update(input.key, patch, who) : ticketStore.get(input.key);
+        if (ticket === null) throw new TicketError(`No ticket ${input.key.trim().toUpperCase()}.`);
+        for (const by of input.block_on ?? []) ticket = await ticketStore.block(input.key, by, who);
+        for (const by of input.unblock_from ?? []) ticket = await ticketStore.unblock(input.key, by, who);
+        const moves = [input.move, input.before, input.after].filter((value) => value !== undefined);
+        if (moves.length > 1) throw new TicketError("Move it one way: move, before or after.");
+        if (input.before !== undefined) ticket = await ticketStore.rank(input.key, { before: input.before }, who);
+        else if (input.after !== undefined) ticket = await ticketStore.rank(input.key, { after: input.after }, who);
+        else if (input.move === "top") ticket = await ticketStore.rank(input.key, { top: true }, who);
+        else if (input.move === "bottom") ticket = await ticketStore.rank(input.key, { bottom: true }, who);
+        return ticketLine(ticket);
+      }),
+  });
+
+  bb.agents.registerTool({
+    name: "factory_ticket_comment",
+    description:
+      "Add a line to a ticket's activity, signed with your name: a decision, a finding, a review receipt, where the work stands. Activity is append-only; it replaces tracker comments.",
+    presentation: { label: { pending: "Noting on a ticket", completed: "Noted on a ticket" } },
+    parameters: z.object({ key: z.string().min(1).max(40), text: z.string().min(1).max(16000) }),
+    execute: ({ key, text }, { threadId, projectId }) =>
+      toolResult(async () => {
+        const ticket = await tickets.forProject(projectId).note(key, text, engine.actorName(threadId, key));
+        return `Noted on ${ticket.key}.`;
+      }),
+  });
+
   // Only factory threads get the tools. Stage workers report and ask; standing
   // agents also queue work and read the board. Everyone else uses `bb solo-factor`.
   bb.agents.configure((context) => {
     const binding = (context.pluginMetadata as { binding?: { kind?: unknown; agentId?: unknown; projectId?: unknown } })
       .binding;
+    // Ticket tools exist only in a project that keeps its tickets here.
+    const ticketTools = tickets.enabled(context.project.id) ? TICKET_TOOLS : [];
     if (binding?.kind === "stage" || binding?.kind === "owner") {
       // Any stage thread may turn out to own its ticket; the engine refuses
       // the note from one that does not.
       return {
-        tools: ["factory_stage_done", "factory_ask_founder", "factory_ask_owner", "factory_message", "factory_ticket_note", "factory_follow_up", "factory_check_images"],
+        tools: ["factory_stage_done", "factory_wait", "factory_background", "factory_ask_founder", "factory_ask_owner", "factory_message", "factory_ticket_note", "factory_follow_up", "factory_check_images", "factory_assess", ...ticketTools],
         skills: ["solo-factor", "factory-issue-owner", ...PROCESS_SKILLS],
       };
     }
+    // An assessor judges one isolated folder of packets and needs nothing else.
+    if (binding?.kind === "assessor") return { tools: [], skills: [] };
     if (binding?.kind === "agent") {
       const agent =
         typeof binding.agentId === "string" && typeof binding.projectId === "string"
@@ -637,14 +1202,14 @@ const toolResult = async (work: () => Promise<string>) => {
           : undefined;
       const charter = agent !== undefined && SKILLS.has(agent.skill) ? [agent.skill] : [];
       return {
-        tools: ["factory_ask_founder", "factory_close_ask", "factory_message", "factory_enqueue", "factory_status"],
+        tools: ["factory_ask_founder", "factory_close_ask", "factory_message", "factory_enqueue", "factory_status", ...ticketTools],
         skills: ["solo-factor", ...charter, ONBOARDING_SKILL, SEQUENCE_SKILL, ...PROCESS_SKILLS],
       };
     }
     // Any other thread in a project with a factory (a side thread they start,
-    // Experiments & Research) can reach the standing agents (founder, 24 Nov 2026).
+    // Experiments & Research) can reach the standing agents (founder).
     if (store.hasConfig(context.project.id)) {
-      return { tools: ["factory_message", "factory_status"], skills: ["factory-contacts"] };
+      return { tools: ["factory_message", "factory_status", ...(ticketTools.length > 0 ? ["factory_ticket_read"] : [])], skills: ["factory-contacts"] };
     }
     return { tools: [], skills: [] };
   });
@@ -655,7 +1220,7 @@ const toolResult = async (work: () => Promise<string>) => {
     name: "solo-factor",
     summary: "Run tickets through the factory pipeline: lanes, stages, founder inbox, standing agents",
     commands: CLI_COMMANDS,
-    run: (argv, ctx) => runCli(argv, ctx, store, engine, storeScreenshot),
+    run: (argv, ctx) => runCli(argv, ctx, store, engine, storeScreenshot, tickets),
   });
 
   // ------------------------------------------------------------ inbound hook
@@ -784,6 +1349,93 @@ const toolResult = async (work: () => Promise<string>) => {
       answerContexts.set(entryId, route.context);
       return { threadId: route.threadId, provider: ANSWER_MENTION, mentionId: entryId };
     },
+    tickets: async ({ projectId, closed }) => {
+      if (!tickets.enabled(projectId)) return { enabled: false, tickets: [], closedCounts: {}, categories: [], live: {}, problems: [], prBase: null };
+      const { tickets: all, problems } = tickets.forProject(projectId).list();
+      const closedCounts: Record<string, number> = { done: 0, canceled: 0 };
+      for (const ticket of all) if (ticket.status === "done" || ticket.status === "canceled") closedCounts[ticket.status] = (closedCounts[ticket.status] ?? 0) + 1;
+      const sent = closed ? all : all.filter((ticket) => ticket.status !== "done" && ticket.status !== "canceled");
+      return { enabled: true, tickets: sent.map(rowOf), closedCounts, categories: store.getConfig(projectId).backlogCategories, live: liveTickets(store.listItems(projectId), store.getConfig(projectId)), problems, prBase: await prBaseFor(projectId) };
+    },
+    ticket: async ({ projectId, key }) => {
+      const ticketStore = tickets.forProject(projectId);
+      const ticket = ticketStore.get(key);
+      if (ticket === null) throw new TicketError(`No ticket ${key.trim().toUpperCase()}.`);
+      const folder = join(ticketStore.root, ticket.folder);
+      const planPath = join(folder, "plan.md");
+      const config = await bb.sdk.system.config().catch(() => null);
+      return {
+        ticket,
+        path: join(folder, "ticket.md"),
+        plan: existsSync(planPath) ? await readFile(planPath, "utf8") : null,
+        mockups: mockupsOf(folder),
+        hostId: config?.primaryHostId ?? null,
+        live: liveTickets(store.listItems(projectId), store.getConfig(projectId))[ticket.key] ?? null,
+        prBase: await prBaseFor(projectId),
+        categories: store.getConfig(projectId).backlogCategories,
+        hold: engine.boardHold(projectId, ticket.key),
+      };
+    },
+    ticketImage: async ({ projectId, key, name }) => {
+      const ticketStore = tickets.forProject(projectId);
+      const ticket = ticketStore.get(key);
+      if (ticket === null) throw new TicketError(`No ticket ${key.trim().toUpperCase()}.`);
+      const mockup = mockupsOf(join(ticketStore.root, ticket.folder)).find((candidate) => candidate.name === name && candidate.image);
+      if (mockup === undefined) throw new TicketError(`${ticket.key} has no mockup image ${name}.`);
+      if (statSync(mockup.path).size > 4 << 20) throw new TicketError(`${name} is too large to preview here.`);
+      return { mimeType: MOCKUP_IMAGES[extname(mockup.path).toLowerCase()]!, base64: (await readFile(mockup.path)).toString("base64") };
+    },
+    ticketUpdate: async ({ projectId, key, ...patch }) => {
+      const ticketStore = tickets.forProject(projectId);
+      const before = ticketStore.get(key);
+      const leaving = before !== null && patch.status !== undefined && patch.status !== before.status && OFF_BOARD.has(patch.status);
+      if (leaving) refuseHeld(projectId, before.key);
+      const row = rowOf(await ticketStore.update(key, patch, "Founder"));
+      if (leaving) await engine.releaseQueued(projectId, before.key);
+      return row;
+    },
+    ticketCreate: async ({ projectId, productImpact, definitionOfDone, details, project, ...fields }) =>
+      rowOf(
+        await tickets.forProject(projectId).create(
+          { ...fields, project: project?.trim() || null, body: templateBody({ productImpact, definitionOfDone, details }) },
+          "Founder",
+        ),
+      ),
+    ticketMove: async ({ projectId, key, before, after, move, into }) => {
+      const ticketStore = tickets.forProject(projectId);
+      const ticket = ticketStore.get(key);
+      if (ticket === null) throw new TicketError(`No ticket ${key.trim().toUpperCase()}.`);
+      const targetKey = before ?? after;
+      if (targetKey !== undefined) {
+        const target = ticketStore.get(targetKey);
+        if (target === null) throw new TicketError(`No ticket ${targetKey.trim().toUpperCase()}.`);
+        // Dropped onto a ticket in another cell: it takes that ticket's status, priority and shelf first.
+        if (!sameGroup(target, ticket) || target.shelf !== ticket.shelf) {
+          const leaving = target.status !== ticket.status && OFF_BOARD.has(target.status);
+          if (leaving) refuseHeld(projectId, ticket.key);
+          await ticketStore.update(ticket.key, { status: target.status, priority: target.priority, ...(target.shelf === null ? {} : { shelf: target.shelf }) }, "Founder");
+          if (leaving) await engine.releaseQueued(projectId, ticket.key);
+        }
+        return rowOf(await ticketStore.rank(ticket.key, before !== undefined ? { before: target.key } : { after: target.key }, "Founder"));
+      }
+      if (into !== undefined) {
+        const leaving = ticket.status !== "backlog";
+        if (leaving) refuseHeld(projectId, ticket.key);
+        const moved = await ticketStore.update(ticket.key, { status: "backlog", priority: into.priority, shelf: into.shelf }, "Founder");
+        if (leaving) await engine.releaseQueued(projectId, ticket.key);
+        return rowOf(await ticketStore.rank(moved.key, { bottom: true }, "Founder"));
+      }
+      if (move === "top" || move === "bottom") return rowOf(await ticketStore.rank(ticket.key, move === "top" ? { top: true } : { bottom: true }, "Founder"));
+      if (move === "up" || move === "down") {
+        // A neighbour on screen: same status, priority and backlog column.
+        const group = ticketStore.list().tickets.filter((other) => sameGroup(other, ticket) && other.shelf === ticket.shelf);
+        const index = group.findIndex((other) => other.key === ticket.key);
+        const neighbour = group[move === "up" ? index - 1 : index + 1];
+        if (neighbour === undefined) return rowOf(ticket);
+        return rowOf(await ticketStore.rank(ticket.key, move === "up" ? { before: neighbour.key } : { after: neighbour.key }, "Founder"));
+      }
+      throw new TicketError("Say where it goes: before, after, or up, down, top or bottom.");
+    },
     checkScreenshots: async ({ entryId }) => {
       const entry = store.getInbox(entryId);
       const item = entry?.itemId ? store.getItem(entry.itemId) : null;
@@ -799,7 +1451,7 @@ const toolResult = async (work: () => Promise<string>) => {
     },
     dismiss: ({ entryId }) => engine.dismiss(entryId),
     retry: ({ entryId }) => engine.retry(entryId),
-    approve: ({ entryId }) => engine.approveCheck(entryId),
+    approve: ({ entryId, untested }) => engine.approveCheck(entryId, untested === true),
     startAgent: ({ projectId, agentId }) => engine.startAgent(projectId, agentId),
     rotateAgent: ({ projectId, agentId }) => engine.rotateAgent(projectId, agentId),
   });
@@ -825,6 +1477,7 @@ const toolResult = async (work: () => Promise<string>) => {
 const ANSWER_MENTION = "inbox-answer";
 
 /** Skills this plugin ships; `configure` may only select names from here. */
+const TICKET_TOOLS = ["factory_ticket_new", "factory_ticket_read", "factory_ticket_update", "factory_ticket_comment"];
 const SKILLS = new Set(["solo-factor", "factory-architect", "factory-issue-owner", "factory-deployer", "factory-mechanic", "factory-observer", "factory-cleaner", "factory-integrator", "factory-contacts"]);
 
 /**

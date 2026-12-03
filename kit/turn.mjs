@@ -28,10 +28,31 @@ function turnPath(dir, name) {
   return path.join(dir, `${name}.json`);
 }
 
-export function readTurn(dir, name) {
+/** When this machine last booted, in ms; 0 when it cannot be read. */
+export function bootTimeMs() {
+  if (process.env.FACTORY_TURN_BOOT_MS) return Number(process.env.FACTORY_TURN_BOOT_MS) || 0;
+  try {
+    if (process.platform === 'darwin') {
+      const sec = Number(/sec = (\d+)/.exec(execFileSync('sysctl', ['-n', 'kern.boottime'], { encoding: 'utf8' }))?.[1]);
+      return Number.isFinite(sec) ? sec * 1000 : 0;
+    }
+    const btime = Number(/^btime (\d+)$/m.exec(readFileSync('/proc/stat', 'utf8'))?.[1]);
+    return Number.isFinite(btime) ? btime * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * A turn last written before this machine booted is free: the reboot ended
+ * whatever held it, and nothing is left to release it.
+ */
+export function readTurn(dir, name, bootMs = bootTimeMs()) {
   try {
     const turn = JSON.parse(readFileSync(turnPath(dir, name), 'utf8'));
-    return turn && typeof turn.holder === 'string' && Number.isFinite(turn.expiresAt) ? turn : null;
+    if (!turn || typeof turn.holder !== 'string' || !Number.isFinite(turn.expiresAt)) return null;
+    const touchedAt = Number.isFinite(turn.touchedAt) ? turn.touchedAt : turn.takenAt;
+    return Number.isFinite(touchedAt) && touchedAt < bootMs ? null : turn;
   } catch {
     return null;
   }
@@ -60,7 +81,7 @@ export function tryTake({ dir, names, holder, branch, now, turnMinutes = 45 }) {
   const newlyTaken = [];
   for (const name of wanted) {
     const existing = readTurn(dir, name);
-    const turn = { holder, branch, takenAt: existing?.holder === holder ? existing.takenAt : now, expiresAt };
+    const turn = { holder, branch, takenAt: existing?.holder === holder ? existing.takenAt : now, touchedAt: now, expiresAt };
     if (existing?.holder === holder) {
       writeTurn(dir, name, turn, false);
       continue;

@@ -97,10 +97,10 @@ everything else. UI plans are Tier 1 or 2.
 
 ## The plan document
 
-`node scripts/factory/plan-doc.mjs --plan-dir` prints the only place plans
-live. Name the file `<KEY> - short title.md` and keep the standalone
-`Branch:` line exact: it is how every later stage finds this plan (for work
-with no ticket, it is the only way). Use [TEMPLATE.md](TEMPLATE.md) in this
+A plan belongs to a ticket, so the ticket exists first (`factory-tracker`
+skill). The plan is `plan.md` in the ticket's folder in the planning
+repository: `node scripts/factory/plan-doc.mjs --where <KEY>` prints the
+exact path, and it is the only place a plan lives. Use [TEMPLATE.md](TEMPLATE.md) in this
 skill's folder. Rules for filling it:
 
 - **Product explanation** is for the founder, with no code terms: what a
@@ -135,7 +135,9 @@ skill's folder. Rules for filling it:
 
 ## When the plan is written
 
-- With a tracker, add the "Plan written" label (`factory-tracker` skill).
+- Publish it: in the planning repository,
+  `./sync.sh -m "<KEY>: plan" -- "<path to plan.md>"`, and add a note to the
+  ticket ("Plan written.").
 - Run `node scripts/factory/sequence.mjs refresh` so the swimlanes include
   this plan. Exit 3 means the ticket has no lane yet: the Architect places
   it with the `factory-sequence` skill (if you are not the Architect, say so

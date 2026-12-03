@@ -29,7 +29,7 @@ mkdirSync(destination, { recursive: true });
 const manifestPath = path.join(destination, '.installed.json');
 const installed = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : {};
 const next = {};
-for (const file of readdirSync(here).filter((name) => name.endsWith('.mjs') && !name.endsWith('.test.mjs') && name !== 'install.mjs')) {
+for (const file of readdirSync(here).filter((name) => name.endsWith('.mjs') && !name.endsWith('.test.mjs') && name !== 'install.mjs' && name !== 'planning-init.mjs')) {
   const source = readFileSync(path.join(here, file), 'utf8');
   const to = path.join(destination, file);
   // Edited since we installed it: the project owns that change.
@@ -47,8 +47,10 @@ writeFileSync(manifestPath, `${JSON.stringify(next)}\n`);
 const configPath = path.join(target, CONFIG_FILE);
 if (!existsSync(configPath)) {
   const { bb, ...starter } = DEFAULTS;
+  // The planning repository sits beside the product repository by default.
+  starter.planning = { ...starter.planning, repo: `../${path.basename(path.resolve(target))}-planning` };
   writeFileSync(configPath, `${JSON.stringify(starter, null, 2)}\n`);
-  console.log(`wrote     ${CONFIG_FILE} (defaults: set baseBranch, plansDir, ci.check and tracker for this project)`);
+  console.log(`wrote     ${CONFIG_FILE} (set planning.repo, baseBranch and ci.check for this project)`);
 } else {
   console.log(`kept      ${CONFIG_FILE}`);
 }

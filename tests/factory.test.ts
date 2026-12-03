@@ -8,12 +8,20 @@ import {
   makeThreadResponse,
   makeTurnFailedEvent,
 } from "@get-bb/plugin-sdk/testing";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import plugin, { type FactoryState } from "../server.js";
-import { parseRunCommand } from "../src/factory/runScript.js";
+
+// Most tests escalate a twice-stopped thread at once; the grace has its own tests.
+process.env.SOLO_FACTOR_STALL_GRACE_MS = "0";
+process.env.SOLO_FACTOR_TICKET_SYNC_MS = "0";
+process.env.SOLO_FACTOR_TRANSIENT_RETRY_MS = "0";
+process.env.SOLO_FACTOR_FAILED_SETTLE_MS = "0";
+process.env.SOLO_FACTOR_BACKGROUND_POLL_MS = "25";
+import { parsePreRun, parseRunCommand, preRunPrefix } from "../src/factory/runScript.js";
 
 const PROJECT = "proj_1";
 
@@ -36,19 +44,28 @@ function setup() {
   const spawned: Spawned[] = [];
   const sent: { threadId: string; text: string; senderThreadId?: string; attachments?: unknown[] }[] = [];
   const retried: string[] = [];
+  const quotaRetries: { threadId: string; turnRequestId?: string; sendAt?: number; reason: string }[] = [];
+  const stopped: string[] = [];
+  const releasedQuotaRows: string[] = [];
+  const threadOverrides = new Map<string, Partial<ReturnType<typeof makeThreadResponse>>>();
+  const quotaRows = new Map<string, { id: string }>();
+  const agentMetadata = new Map<string, unknown>();
   const archived: string[] = [];
   const updated: { threadId: string; model?: string; reasoningLevel?: string; title?: string }[] = [];
   const renamed: { environmentId: string; name: string }[] = [];
   const archivedWorkspaces: string[] = [];
   let failSpawn = false;
+  const terminals: { id: string; command: string; threadId: string }[] = [];
+  const terminalState = new Map<string, { status: string; exitCode: number | null; text: string }>();
   /** Who started each thread's latest turn. */
+  const quotaFailures = new Map<string, { requestId: string; detail: string }>();
   const lastTurn = new Map<string, "user" | "agent" | "plugin">();
   const host = createFakePluginHost({
     pluginId: "solo-factor",
     agentSkillIds: ["solo-factor", "factory-architect", "factory-issue-owner", "factory-deployer", "factory-mechanic", "factory-observer", "factory-cleaner", "factory-integrator", "factory-contacts", "factory-onboarding", "factory-debug", "factory-plan", "factory-review-plan", "factory-build", "factory-review-code", "factory-ship", "factory-tracker", "factory-sequence"],
     sdk: {
       projects: {
-        list: async () => [{ id: PROJECT, name: "Acme" }],
+        list: async () => [{ id: PROJECT, name: "Acme", sources: [{ path: process.cwd() }] }],
         attachments: {
           upload: async (args: { filename: string; mimeType?: string; clientFile: Uint8Array }) => ({
             type: "localImage", path: `/attachments/${args.filename}`, name: args.filename, mimeType: args.mimeType, sizeBytes: args.clientFile.length,
@@ -69,29 +86,70 @@ function setup() {
             environmentId: environment.type === "reuse" ? environment.environmentId! : null,
           });
         },
-        get: async (args: { threadId: string }) => {
-          const thread = spawned.find((candidate) => candidate.id === args.threadId)!;
+        get: async ({ threadId }: { threadId: string }) => {
+          const thread = spawned.find((candidate) => candidate.id === threadId);
           return makeThreadResponse({
-            id: thread.id,
+            id: threadId,
             projectId: PROJECT,
-            environmentId:
-              thread.environment.type === "reuse" ? thread.environment.environmentId! : `env_${thread.id}`,
+            providerId: thread?.providerId ?? "echo-agent",
+            environmentId: thread?.environment.type === "reuse" ? thread.environment.environmentId! : `env_${threadId}`,
+            ...threadOverrides.get(threadId),
           });
         },
-        events: {
-          list: async (args: { threadId: string }) =>
-            lastTurn.has(args.threadId)
-              ? [{ type: "client/turn/requested", createdAt: Date.now(), data: { initiator: lastTurn.get(args.threadId) === "agent" ? "agent" : "user", senderThreadId: null, originPluginId: lastTurn.get(args.threadId) === "plugin" ? "solo-factor" : null } }]
-              : [],
+        defaultExecutionOptions: async ({ threadId }: { threadId: string }) => ({
+          model: updated.filter((entry) => entry.threadId === threadId && entry.model).at(-1)?.model ??
+            spawned.find((thread) => thread.id === threadId)?.model,
+        }),
+        updatePluginMetadata: async ({ threadId, set, remove }: { threadId: string; set?: { binding: unknown }; remove?: string[] }) => {
+          if (remove?.includes("binding")) agentMetadata.delete(threadId);
+          if (set !== undefined) agentMetadata.set(threadId, set.binding);
+          return {};
         },
-        send: async (args: { threadId: string; input: { text: string }[]; senderThreadId?: string }) => {
+        stop: async ({ threadId }: { threadId: string }) => {
+          stopped.push(threadId);
+          return {};
+        },
+        queuedMessages: {
+          list: async ({ threadId }: { threadId: string }) => {
+            const row = quotaRows.get(threadId);
+            return row === undefined ? [] : [row];
+          },
+          send: async ({ threadId, queuedMessageId }: { threadId: string; queuedMessageId: string }) => {
+            quotaRows.delete(threadId);
+            releasedQuotaRows.push(queuedMessageId);
+            return {};
+          },
+          delete: async ({ threadId }: { threadId: string }) => {
+            quotaRows.delete(threadId);
+            return {};
+          },
+        },
+        events: {
+          list: async (args: { threadId: string; types?: string[] }) => {
+            const failure = quotaFailures.get(args.threadId);
+            if (failure && args.types?.includes("provider/error")) {
+              return [{ type: "provider/error", seq: 2, data: { detail: failure.detail, errorInfo: { category: "rate-limit" } } }];
+            }
+            if (failure && args.types?.includes("client/turn/requested")) {
+              return [{ type: "client/turn/requested", seq: 1, data: { requestId: failure.requestId } }];
+            }
+            return lastTurn.has(args.threadId)
+              ? [{ type: "client/turn/requested", createdAt: Date.now(), data: { initiator: lastTurn.get(args.threadId) === "agent" ? "agent" : "user", senderThreadId: null, originPluginId: lastTurn.get(args.threadId) === "plugin" ? "solo-factor" : null } }]
+              : [];
+          },
+        },
+        send: async (args: { threadId: string; input: { text: string }[]; senderThreadId?: string; sendAt?: number }) => {
           lastTurn.set(args.threadId, "agent");
-          sent.push({ threadId: args.threadId, text: args.input[0]!.text, senderThreadId: args.senderThreadId, ...(args.input.length > 1 ? { attachments: args.input.slice(1) } : {}) });
+          sent.push({ threadId: args.threadId, text: args.input[0]!.text, senderThreadId: args.senderThreadId, ...(args.sendAt === undefined ? {} : { sendAt: args.sendAt }), ...(args.input.length > 1 ? { attachments: args.input.slice(1) } : {}) });
           return { ok: true, delivery: "sent" };
         },
-        retry: async (args: { threadId: string }) => {
+        retry: async (args: (typeof quotaRetries)[number]) => {
           retried.push(args.threadId);
-          return {};
+          if (args.turnRequestId !== undefined) quotaRetries.push(args);
+          if (args.sendAt === undefined) return { delivery: "sent" };
+          const queuedMessageId = `queued_${quotaRetries.length}`;
+          quotaRows.set(args.threadId, { id: queuedMessageId });
+          return { delivery: "queued", queuedMessageId };
         },
         unpin: async () => ({}),
         archive: async (args: { threadId: string }) => {
@@ -106,7 +164,7 @@ function setup() {
       },
       environments: {
         // The main checkout, where standing agents run, is not a worktree.
-        get: async (args: { environmentId: string }) => ({ id: args.environmentId, name: null, isWorktree: args.environmentId !== "env_main" }),
+        get: async (args: { environmentId: string }) => ({ id: args.environmentId, name: null, isWorktree: args.environmentId !== "env_main", path: `/worktrees/${args.environmentId}` }),
         archiveThreads: async (args: { environmentId: string }) => {
           archivedWorkspaces.push(args.environmentId);
           return {};
@@ -117,6 +175,17 @@ function setup() {
         },
       },
       plugins: { callRpc: async () => ({ ok: true, channels: [] }) },
+      terminals: {
+        create: async (args: { scope: { threadId: string }; start: { command: string } }) => {
+          const id = `term_${terminals.length + 1}`;
+          terminals.push({ id, command: args.start.command, threadId: args.scope.threadId });
+          return { id };
+        },
+        output: async (args: { terminalId: string }) => {
+          const state = terminalState.get(args.terminalId) ?? { status: "running", exitCode: null, text: "" };
+          return { chunks: [{ dataBase64: Buffer.from(state.text).toString("base64"), seq: 1 }], status: state.status, exitCode: state.exitCode, closeReason: null, nextSeq: 2, truncated: false };
+        },
+      },
     } as never,
   });
   const { harness } = host;
@@ -149,8 +218,16 @@ function setup() {
     host,
     harness,
     spawned,
+    terminals,
+    terminalState,
     sent,
     retried,
+    quotaRetries,
+    quotaFailures,
+    stopped,
+    releasedQuotaRows,
+    threadOverrides,
+    agentMetadata,
     archived,
     archivedWorkspaces,
     renamed,
@@ -169,11 +246,13 @@ function setup() {
 
 let t: ReturnType<typeof setup>;
 beforeEach(async () => {
+  process.env.SOLO_FACTOR_ASSESS_DIR = mkdtempSync(join(tmpdir(), "assess-registry-"));
   t = setup();
   await plugin(t.host.bb);
 });
 afterEach(async () => {
   await t.harness.lifecycle.dispose();
+  rmSync(process.env.SOLO_FACTOR_ASSESS_DIR!, { recursive: true, force: true });
 });
 
 describe("swimlanes", () => {
@@ -200,14 +279,28 @@ describe("swimlanes", () => {
     });
   });
 
-  it("runs one ticket per lane with no overall limit on lanes", async () => {
+  it("runs one ticket per lane and at most six agents in total (the founder's memory limit)", async () => {
     for (const lane of ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]) {
-      await t.enqueue(`APP-${lane}1`, lane, "small-bug");
-      await t.enqueue(`APP-${lane}2`, lane, "small-bug");
+      await t.enqueue(`APP-${lane}1`, lane, "reviewed");
+      await t.enqueue(`APP-${lane}2`, lane, "reviewed");
     }
     const items = (await t.state()).items;
-    expect(items.filter((item) => item.status === "running")).toHaveLength(10);
-    expect(items.filter((item) => item.status === "queued")).toHaveLength(10);
+    expect(items.filter((item) => item.status === "running")).toHaveLength(6);
+    expect(new Set(items.filter((item) => item.status === "running").map((item) => item.lane)).size).toBe(6);
+    expect(items.filter((item) => item.status === "queued")).toHaveLength(14);
+  });
+
+  it("runs small bugs and the Urgent lane outside the six-agent cap (founder, 30 Nov 2026)", async () => {
+    for (const lane of ["A", "B", "C", "D", "E", "F", "G"]) await t.enqueue(`APP-${lane}1`, lane, "reviewed");
+    expect((await t.state()).items.filter((item) => item.status === "running")).toHaveLength(6);
+    expect((await t.item("APP-G1")).status).toBe("queued");
+    // As APP-1106: an urgent ticket starts although six stages are running.
+    await t.enqueue("APP-1106", "Urgent", "planned");
+    expect((await t.item("APP-1106")).status).toBe("running");
+    // A small bug on its own starts too, and neither takes a regular ticket's slot.
+    await t.rpc("enqueue", { projectId: PROJECT, key: "APP-1102", title: "Title", brief: "", lane: "Fixes", pipeline: "small-bug", alone: true });
+    expect((await t.item("APP-1102")).status).toBe("running");
+    expect((await t.item("APP-G1")).status).toBe("queued");
   });
 
   it("lets the founder drag a waiting ticket to a new place in its lane", async () => {
@@ -474,7 +567,7 @@ describe("a ticket's issue owner fields everything about it", () => {
 
   it("accepts an inbox answer whose own pill already closed the entry when it reached the thread", async () => {
     await start();
-    await t.tool("factory_ask_founder", "th_1", { kind: "todo", question: "Install Tailscale on Friday." });
+    await t.tool("factory_ask_founder", "th_1", { kind: "todo", question: "Install the VPN on Friday." });
     const entry = (await t.state()).inbox[0]!;
     const hook = t.harness.registrations.hooks["message.dispatch"]!;
     await hook(makeMessageDispatchHookContext({
@@ -666,6 +759,24 @@ describe("small bugs ride with a planned ticket", () => {
     expect(t.sent.at(-1)!.text).toContain("A small bug now rides with APP-1: APP-51");
   });
 
+  it("takes an urgent small bug off its ride and runs it on its own with --alone", async () => {
+    await t.enqueue("APP-1", "Checkout", "planned");
+    await t.enqueue("APP-2", "Checkout", "planned");
+    await t.enqueue("APP-72", "", "small-bug");
+    expect((await t.item("APP-1")).riders.map((rider) => rider.key)).toEqual(["APP-72"]);
+    // As APP-1072 on 28 Nov: riding with a queued ticket, it could not start that night.
+    const refused = await t.harness.behavior.runCli(["enqueue", "APP-72", "Fallback", "week", "--pipeline", "small-bug", "--lane", "Urgent"], { projectId: PROJECT });
+    expect(refused.stderr).toMatch(/--alone/);
+    await t.harness.behavior.runCli(["enqueue", "APP-72", "Fallback", "week", "--pipeline", "small-bug", "--lane", "Urgent", "--alone"], { projectId: PROJECT });
+    expect((await t.item("APP-1")).riders).toEqual([]);
+    expect(await t.item("APP-72")).toMatchObject({ status: "running", lane: "Urgent", pipeline: "small-bug" });
+    expect(t.spawned.at(-1)).toMatchObject({ title: "Fix" });
+    expect(t.spawned.at(-1)!.prompt).toContain("Never type a slash command such as /ship");
+    // Nothing runs after Fix, so it merges before reporting (APP-1072 reported "ready for Ship" and stayed unmerged).
+    expect(t.spawned.at(-1)!.prompt).toContain("This is the last stage: nothing runs after it");
+    expect(t.spawned.find((s) => s.title === "Issue owner")!.prompt).not.toContain("This is the last stage");
+  });
+
   it("runs a small bug on its own only when no planned ticket is coming up, and moves it if its ticket is cancelled", async () => {
     await t.enqueue("APP-60", "Checkout", "small-bug");
     expect(t.spawned.at(-1)).toMatchObject({ title: "Fix" });
@@ -704,6 +815,22 @@ describe("founder inbox", () => {
     expect((await t.state()).inbox.some((entry) => entry.id === asked.id)).toBe(true);
     await t.harness.behavior.runCli(["cancel", "APP-1"], { projectId: PROJECT });
     expect((await t.state()).inbox.some((entry) => entry.id === asked.id)).toBe(false);
+  });
+
+  it("sends a blocked report with no other owner to the Architect, never the founder's inbox (founder, 30 Nov 2026)", async () => {
+    const architect = await t.rpc<{ threadId: string }>("startAgent", { projectId: PROJECT, agentId: "architect" });
+    // As APP-1102: a small bug's fix stage is its own owner, and CI broke.
+    await t.rpc("enqueue", { projectId: PROJECT, key: "APP-1102", title: "Club session week", brief: "", lane: "Fixes", pipeline: "small-bug", alone: true });
+    const fix = (await t.item("APP-1102")).threads.fix!;
+    const reply = await t.tool("factory_stage_done", fix, { outcome: "blocked", summary: "CI's Jest suite runs out of memory." });
+    expect(reply).toContain("sent to the Architect");
+    expect((await t.state()).inbox).toEqual([]);
+    expect(t.sent.at(-1)).toMatchObject({ threadId: architect.threadId, senderThreadId: fix });
+    expect(t.sent.at(-1)!.text).toContain("CI's Jest suite runs out of memory.");
+    // It is a declared wait, not a stall, and the Architect's reply reaches the stage.
+    expect(await t.item("APP-1102")).toMatchObject({ status: "running", waitingNote: "blocked; with the Architect (about 240 min)" });
+    await t.tool("factory_message", architect.threadId, { to: "APP-1102:fix", message: "The CI fix is on main; merge main and ship." });
+    expect(t.sent.at(-1)).toMatchObject({ threadId: fix });
   });
 
   it("refuses a test account email too long to type on a phone", async () => {
@@ -793,6 +920,122 @@ describe("founder inbox", () => {
     expect((await t.state()).inbox).toHaveLength(0);
   });
 
+  it("sends a twice-stopped stage to its issue owner first, and to the founder only if it stays quiet", async () => {
+    await t.enqueue("APP-1", "Checkout", "planned");
+    await t.tool("factory_stage_done", "th_1", { outcome: "complete", change_note: NOTE, summary: "Plan reviewed." });
+    await t.emit("thread.idle", "th_2", { lastAssistantText: "Build paused." });
+    expect(t.sent.at(-1)).toMatchObject({ threadId: "th_2" });
+    expect(t.sent.at(-1)!.text).toContain("factory_wait");
+    await t.emit("thread.idle", "th_2", { lastAssistantText: "Still paused." });
+    // The owner hears first, with the stage's last words; the founder does not.
+    expect(t.sent.at(-1)).toMatchObject({ threadId: "th_1" });
+    expect(t.sent.at(-1)!.text).toContain("APP-1's build stage stopped twice");
+    expect(t.sent.at(-1)!.text).toContain("Still paused.");
+    expect((await t.state()).inbox).toEqual([]);
+    expect((await t.item("APP-1")).status).toBe("running");
+    // It stops again without the owner getting it moving: now the founder hears.
+    await t.emit("thread.idle", "th_2", { lastAssistantText: "Paused again." });
+    expect((await t.state()).inbox[0]).toMatchObject({ kind: "stalled", context: "Paused again." });
+  });
+
+  it("with a grace, tells the owner after one quiet grace and the founder after another, unless the stage wakes", async () => {
+    // Wide margins: with a 60 ms grace and 100 ms waits the second grace fired
+    // before the first check on a loaded machine, on main as well (28 Nov 2026).
+    process.env.SOLO_FACTOR_STALL_GRACE_MS = "250";
+    try {
+      await t.enqueue("APP-1", "Checkout", "planned");
+      await t.tool("factory_stage_done", "th_1", { outcome: "complete", change_note: NOTE, summary: "Plan reviewed." });
+      await t.emit("thread.idle", "th_2", { lastAssistantText: "Paused." });
+      await t.emit("thread.idle", "th_2", { lastAssistantText: "Paused." });
+      expect(t.sent.at(-1)!.threadId).toBe("th_2");
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      expect(t.sent.at(-1)!.threadId).toBe("th_1");
+      expect((await t.state()).inbox).toEqual([]);
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      expect((await t.state()).inbox[0]).toMatchObject({ kind: "stalled" });
+    } finally {
+      process.env.SOLO_FACTOR_STALL_GRACE_MS = "0";
+    }
+  });
+
+  it("nudges a stage whose declared wait has run long past its stated length, and tells the Architect", async () => {
+    const architect = await t.rpc<{ threadId: string }>("startAgent", { projectId: PROJECT, agentId: "architect" });
+    await t.enqueue("APP-1", "Checkout", "planned");
+    await t.tool("factory_stage_done", "th_2", { outcome: "complete", change_note: NOTE, summary: "Plan reviewed." }).catch(() => undefined);
+    const item = await t.item("APP-1");
+    const stageThread = Object.values(item.threads).at(-1)!;
+    // As APP-1069's reviewer did on 27 Nov: it waits on a background QA job.
+    await t.tool("factory_wait", stageThread, { reason: "a 45-minute background QA job (bndxplfem)" });
+    await t.emit("thread.idle", stageThread, { lastAssistantText: "Waiting on QA." });
+    expect((await t.harness.behavior.runCli(["check-waits"], { projectId: PROJECT })).stdout).toContain("No stage has waited");
+    process.env.SOLO_FACTOR_STALE_WAIT_MS = "0";
+    try {
+      const before = t.sent.length;
+      const cli = await t.harness.behavior.runCli(["check-waits"], { projectId: PROJECT });
+      expect(cli.stdout).toContain("APP-1: nudged after waiting");
+      const sent = t.sent.slice(before);
+      expect(sent.find((m) => m.threadId === stageThread)?.text).toContain("Check on it now");
+      expect(sent.find((m) => m.threadId === architect.threadId)?.text).toContain("nudged it to check and carry on");
+      expect((await t.item("APP-1")).waitingNote).toBeNull();
+      // Once nudged, it is not nudged again for the same wait.
+      expect((await t.harness.behavior.runCli(["check-waits"], { projectId: PROJECT })).stdout).toContain("No stage has waited");
+    } finally {
+      delete process.env.SOLO_FACTOR_STALE_WAIT_MS;
+    }
+  });
+
+  it("reads the expected length of a wait from what the stage said", async () => {
+    const { staleWaitMs } = await import("../src/factory/engine.js");
+    // Stated length plus ten minutes, else half an hour (28 Nov 2026).
+    expect(staleWaitMs("a 45-minute background QA job")).toBe(55 * 60_000);
+    expect(staleWaitMs("CI, about 2 hours")).toBe(130 * 60_000);
+    expect(staleWaitMs("code review of the F/G delta")).toBe(30 * 60_000);
+    expect(staleWaitMs("a 5 min check")).toBe(15 * 60_000);
+  });
+
+  it("does not treat a stage that declared a wait as stalled, until it wakes", async () => {
+    await t.enqueue("APP-1", "Checkout", "planned");
+    await t.tool("factory_stage_done", "th_1", { outcome: "complete", change_note: NOTE, summary: "Plan reviewed." });
+    // As APP-991's ship stage should have: it waits on a re-review its owner started.
+    expect(await t.tool("factory_wait", "th_2", { reason: "code review of the F/G delta" })).toContain("Waiting on: code review of the F/G delta");
+    expect((await t.item("APP-1")).waitingNote).toBe("code review of the F/G delta");
+    const before = t.sent.length;
+    await t.emit("thread.idle", "th_2", { lastAssistantText: "Waiting on review." });
+    await t.emit("thread.idle", "th_2", { lastAssistantText: "Still waiting on review." });
+    expect(t.sent.length).toBe(before);
+    expect((await t.state()).inbox).toEqual([]);
+    // A message wakes it; the wait ends, and ending its turn again needs a report or a new wait.
+    await t.emit("thread.active", "th_2");
+    expect((await t.item("APP-1")).waitingNote).toBeNull();
+    await t.emit("thread.idle", "th_2", { lastAssistantText: "Hm." });
+    expect(t.sent.at(-1)).toMatchObject({ threadId: "th_2" });
+    expect(t.sent.at(-1)!.text).toContain("You stopped without reporting");
+  });
+
+  it("waits out a grace before calling a twice-stopped thread stalled, and a thread that wakes is never raised", async () => {
+    process.env.SOLO_FACTOR_STALL_GRACE_MS = "60";
+    try {
+      await t.enqueue("APP-1", "Checkout", "reviewed");
+      await t.emit("thread.idle", "th_1", { lastAssistantText: "Running local CI." });
+      // As APP-1009's owner did: it ends its turn while a background job runs.
+      await t.emit("thread.idle", "th_1", { lastAssistantText: "CI still running; back when it passes." });
+      expect((await t.state()).inbox).toHaveLength(0);
+      // The job finishes and wakes it within the grace: nothing reaches the founder.
+      await t.emit("thread.active", "th_1");
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect((await t.state()).inbox).toHaveLength(0);
+      expect((await t.item("APP-1")).status).toBe("running");
+      // Quiet for the whole grace: now they hear of it.
+      await t.emit("thread.idle", "th_1", { lastAssistantText: "Stopped." });
+      expect((await t.state()).inbox).toHaveLength(0);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect((await t.state()).inbox[0]).toMatchObject({ kind: "stalled", context: "Stopped." });
+      expect((await t.item("APP-1")).status).toBe("stalled");
+    } finally {
+      process.env.SOLO_FACTOR_STALL_GRACE_MS = "0";
+    }
+  });
+
   it("clears a stall notice when a stalled agent then asks for a decision", async () => {
     await t.enqueue("APP-1", "Checkout", "reviewed");
     await t.emit("thread.idle", "th_1", { lastAssistantText: "Hm." });
@@ -804,33 +1047,42 @@ describe("founder inbox", () => {
     expect((await t.item("APP-1")).status).toBe("with-owner");
   });
 
-  it("puts a failed turn in the inbox and retries it on request", async () => {
+  it("routes a failed turn to the Architect and clears the failure when the same thread resumes", async () => {
     await t.enqueue("APP-1", "Checkout", "reviewed");
-    await t.emit("thread.failed", "th_1", { error: "rate limited" });
-    const { inbox } = await t.state();
-    expect(inbox[0]).toMatchObject({ kind: "failed", context: "rate limited" });
+    const architect = await t.rpc<{ threadId: string }>("startAgent", { projectId: PROJECT, agentId: "architect" });
+    await t.emit("thread.failed", "th_1", { error: "provider stopped" });
+    expect(t.sent.at(-1)).toMatchObject({
+      threadId: architect.threadId, text: expect.stringContaining("provider stopped"),
+    });
+    expect(t.sent.at(-1)?.text).toContain("bb thread retry th_1");
+    expect((await t.state()).inbox).toEqual([]);
+    expect((await t.item("APP-1")).status).toBe("failed");
 
-    await t.rpc("retry", { entryId: inbox[0]!.id });
-    expect(t.retried).toEqual(["th_1"]);
+    await t.emit("thread.active", "th_1");
     expect((await t.item("APP-1")).status).toBe("running");
   });
 
-  it("reports a stage that could not start, and starts it again on retry", async () => {
+  it("reports a stage that could not start and starts it on an Architect restart", async () => {
+    const architect = await t.rpc<{ threadId: string }>("startAgent", { projectId: PROJECT, agentId: "architect" });
     t.breakSpawn(true);
     await t.enqueue("APP-1", "Checkout", "reviewed");
-    const { inbox } = await t.state();
-    expect(inbox[0]!.context).toContain("provider unavailable");
+    expect(t.sent.at(-1)).toMatchObject({
+      threadId: architect.threadId, text: expect.stringContaining("provider unavailable"),
+    });
+    expect((await t.state()).inbox).toEqual([]);
 
     t.breakSpawn(false);
-    await t.rpc("retry", { entryId: inbox[0]!.id });
-    expect(t.spawned[0]!.title).toBe("Execution");
+    await t.harness.behavior.runCli(["restart", "APP-1"], { projectId: PROJECT });
+    expect(t.spawned.at(-1)!.title).toBe("Execution");
     expect((await t.item("APP-1")).status).toBe("running");
   });
 
-  it("flags a stage thread that was archived out from under its ticket", async () => {
+  it("alerts the Architect when a stage thread is archived out from under its ticket", async () => {
     await t.enqueue("APP-1", "Checkout", "reviewed");
     await t.emit("thread.archived", "th_1");
-    expect((await t.state()).inbox[0]!.kind).toBe("failed");
+    expect(t.spawned.at(-1)).toMatchObject({ title: "Architect", prompt: expect.stringContaining("bb solo-factor restart APP-1") });
+    expect((await t.state()).inbox).toEqual([]);
+    expect((await t.item("APP-1")).status).toBe("failed");
   });
 });
 
@@ -859,6 +1111,59 @@ describe("standing agents and messaging", () => {
     expect(t.spawned).toHaveLength(2);
     const agent = (await t.state()).agents.find((state) => state.agentId === "architect")!;
     expect(agent).toMatchObject({ threadId: "th_2", rotating: false });
+  });
+
+  it("lets a chat on the new provider take over the role without asking the old agent to hand off", async () => {
+    await t.harness.behavior.runCli(["role", "mechanic", "--provider", "claude-code", "--model", "opus"], { projectId: PROJECT });
+    await t.rpc("startAgent", { projectId: PROJECT, agentId: "mechanic" });
+    await t.harness.behavior.runCli(["role", "mechanic", "--provider", "codex", "--model", "sol"], { projectId: PROJECT });
+    t.threadOverrides.set("th_1", { status: "error", environmentId: "env_main" });
+    t.threadOverrides.set("handoff", { status: "active", providerId: "codex", environmentId: "env_other" });
+    const adopt = () => t.harness.behavior.runCli(["agent", "adopt", "mechanic", "--json"], { projectId: PROJECT, threadId: "handoff" });
+    expect((await adopt()).exitCode).toBe(1);
+    t.threadOverrides.set("handoff", { status: "active", providerId: "codex", environmentId: "env_main" });
+    const adopted = await adopt();
+    expect(adopted.exitCode).toBe(0);
+    expect(JSON.parse(adopted.stdout!)).toMatchObject({ previousThreadId: "th_1", memoryPath: expect.any(String), state: { threadId: "handoff" } });
+    expect(t.agentMetadata.get("handoff")).toEqual({ kind: "agent", projectId: PROJECT, agentId: "mechanic" });
+    expect(t.sent).toHaveLength(0);
+    await t.harness.behavior.runCli(["prompt", "mechanic", "Scheduled maintenance"], { projectId: PROJECT });
+    expect(t.sent.at(-1)).toMatchObject({ threadId: "handoff", text: "Scheduled maintenance" });
+  });
+
+  it("lets a rotated-out chat return to its own role, and to no other (2 Dec 2026)", async () => {
+    await t.harness.behavior.runCli(["role", "mechanic", "--provider", "claude-code", "--model", "opus"], { projectId: PROJECT });
+    await t.rpc("startAgent", { projectId: PROJECT, agentId: "mechanic" });
+    await t.harness.behavior.runCli(["role", "mechanic", "--provider", "codex", "--model", "sol"], { projectId: PROJECT });
+    await t.rpc("rotateAgent", { projectId: PROJECT, agentId: "mechanic" });
+    await t.emit("thread.idle", "th_1", { lastAssistantText: "Memory updated." });
+    expect((await t.state()).agents.find((agent) => agent.agentId === "mechanic")).toMatchObject({ threadId: "th_2" });
+    await t.harness.behavior.runCli(["role", "mechanic", "--provider", "claude-code", "--model", "opus"], { projectId: PROJECT });
+    t.threadOverrides.set("th_2", { status: "idle", providerId: "codex", environmentId: "env_main" });
+    t.threadOverrides.set("th_1", { status: "active", providerId: "claude-code", environmentId: "env_main" });
+    await t.rpc("startAgent", { projectId: PROJECT, agentId: "architect" });
+    const other = await t.harness.behavior.runCli(["agent", "adopt", "architect"], { projectId: PROJECT, threadId: "th_1" });
+    expect(other.exitCode).toBe(1);
+    expect(other.stderr).toContain("already registered");
+    const back = await t.harness.behavior.runCli(["agent", "adopt", "mechanic", "--json"], { projectId: PROJECT, threadId: "th_1" });
+    expect(back.exitCode).toBe(0);
+    expect(JSON.parse(back.stdout!)).toMatchObject({ previousThreadId: "th_2", state: { threadId: "th_1" } });
+    await t.harness.behavior.runCli(["prompt", "mechanic", "Scheduled maintenance"], { projectId: PROJECT });
+    expect(t.sent.at(-1)).toMatchObject({ threadId: "th_1", text: "Scheduled maintenance" });
+  });
+
+  it("asks a standing agent to trim a memory file past 150 lines, on start and at handoff (Architect, 30 Nov 2026)", async () => {
+    const memory = join(mkdtempSync(join(tmpdir(), "memory-")), "Architect memory.md");
+    const config = ((await t.state()) as FactoryState).config;
+    await t.rpc("saveConfig", { projectId: PROJECT, config: { ...config, agents: { ...config.agents, architect: { ...config.agents.architect!, memoryPath: memory } } } });
+    writeFileSync(memory, "line\n".repeat(150));
+    const first = await t.rpc<{ threadId: string }>("startAgent", { projectId: PROJECT, agentId: "architect" });
+    expect(t.spawned[0]!.prompt).not.toContain("past the 150-line limit");
+    writeFileSync(memory, "line\n".repeat(342));
+    await t.rpc("rotateAgent", { projectId: PROJECT, agentId: "architect" });
+    expect(t.sent.at(-1)!.text).toContain("is 342 lines, past the 150-line limit. Trim it below 150 now");
+    await t.emit("thread.idle", first.threadId, { lastAssistantText: "Memory updated." });
+    expect(t.spawned[1]!.prompt).toContain("is 342 lines, past the 150-line limit");
   });
 
   it("lets a scheduled prompt start a standing agent and reuse its thread afterwards", async () => {
@@ -968,7 +1273,7 @@ describe("standing agents and messaging", () => {
     expect(names(outsider?.tools)).toEqual([]);
 
     const worker = await configure({ binding: { kind: "stage", itemId: "itm_1", stage: "build" } });
-    expect(names(worker?.tools)).toEqual(["factory_stage_done", "factory_ask_founder", "factory_ask_owner", "factory_check_images", "factory_ticket_note", "factory_follow_up", "factory_message"]);
+    expect(names(worker?.tools)).toEqual(["factory_stage_done", "factory_ask_founder", "factory_ask_owner", "factory_check_images", "factory_assess", "factory_background", "factory_wait", "factory_ticket_note", "factory_follow_up", "factory_message"]);
     expect(JSON.stringify(worker?.skills)).toContain("factory-issue-owner");
 
     const architect = await configure({ binding: { kind: "agent", agentId: "architect", projectId: PROJECT } });
@@ -1068,6 +1373,47 @@ describe("the founder tries a visible change before it ships", () => {
     expect((await t.state()).inbox).toEqual([]);
   });
 
+  it("refuses an approval when dev ran another branch's server code while they tested, and approves when the check cannot run", async () => {
+    await toGate();
+    const argsFile = join(mkdtempSync(join(tmpdir(), "verify-")), "args");
+    const setVerify = (body: string) => t.harness.behavior.runCli(["config", "--check-verify-command", `f() { echo "$@" > ${argsFile}; ${body}; }; f`], { projectId: PROJECT });
+    await setVerify(`echo "Dev ran APP-2's coach while you tested. Tap Run, retest, then approve."; exit 3`);
+    const entry = (await t.state()).inbox.find((candidate) => candidate.kind === "check")!;
+    await expect(t.rpc("approve", { entryId: entry.id })).rejects.toThrow(/Dev ran APP-2's coach while you tested/);
+    expect((await t.item("APP-1")).status).toBe("needs-founder");
+    expect((await t.state()).inbox.some((candidate) => candidate.id === entry.id)).toBe(true);
+    // The command hears the build's worktree (code review reuses the builder's), when the check was posted, and the key.
+    expect(readFileSync(argsFile, "utf8").trim()).toBe(`--checkout /worktrees/env_th_1 --since ${new Date(entry.createdAt).toISOString()} --key APP-1`);
+    // A broken check never blocks them: it approves.
+    await setVerify("exit 1");
+    await t.rpc("approve", { entryId: entry.id });
+    expect(t.spawned.at(-1)!.title).toBe("Ship");
+  });
+
+  it("warns whoever gets their notes on a check when their test ran another ticket's server code", async () => {
+    await toGate();
+    await t.harness.behavior.runCli(["config", "--check-verify-command", `f() { echo "APP-1065 deployed its own coach to dev at 6:20 pm, after you pressed Run."; exit 3; }; f`], { projectId: PROJECT });
+    const entry = (await t.state()).inbox.find((candidate) => candidate.kind === "check")!;
+    await t.rpc("answer", { entryId: entry.id, answer: "Sunday was skipped." });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const warning = t.sent.find((m) => m.text.startsWith("Before acting on the founder's notes"));
+    expect(warning?.text).toContain("APP-1065 deployed its own coach");
+  });
+
+  it("asks before approving a build they never tried, and ships only on their explicit choice", async () => {
+    await toGate();
+    await t.harness.behavior.runCli(["config", "--check-verify-command", `f() { echo "You have not pressed Run on this build since its check arrived."; exit 4; }; f`], { projectId: PROJECT });
+    const entry = (await t.state()).inbox.find((candidate) => candidate.kind === "check")!;
+    // As APP-1064 on 28 Nov: an approval with no sign of a test does not ship by itself.
+    expect(await t.rpc("approve", { entryId: entry.id })).toEqual({ needsConfirm: "You have not pressed Run on this build since its check arrived." });
+    expect((await t.item("APP-1")).status).toBe("needs-founder");
+    const cli = await t.harness.behavior.runCli(["approve", entry.id], { projectId: PROJECT });
+    expect(cli.exitCode).toBe(1);
+    expect(cli.stderr).toMatch(/--untested/);
+    await t.rpc("approve", { entryId: entry.id, untested: true });
+    expect(t.spawned.at(-1)!.title).toBe("Ship");
+  });
+
   it("holds at the gate when the ship stage itself sends a check, and reruns ship once they approves", async () => {
     await t.enqueue("APP-1", "Checkout", "reviewed");
     await t.tool("factory_stage_done", "th_1", { outcome: "complete", change_note: NOTE, summary: "Built." });
@@ -1086,6 +1432,84 @@ describe("the founder tries a visible change before it ships", () => {
     expect((await t.item("APP-1")).status).toBe("running");
     await t.tool("factory_stage_done", (await t.item("APP-1")).threads.ship!, { outcome: "complete", change_note: NOTE, summary: "Merged." });
     expect((await t.item("APP-1")).status).toBe("done");
+  });
+
+  it("starts the lane's next ticket as soon as the one ahead reaches their phone check", async () => {
+    await t.enqueue("APP-1", "Checkout", "reviewed");
+    await t.enqueue("APP-2", "Checkout", "reviewed");
+    expect((await t.item("APP-2")).status).toBe("queued");
+    await t.tool("factory_stage_done", "th_1", { outcome: "complete", change_note: NOTE, summary: "Built." });
+    await t.tool("factory_stage_done", "th_2", { outcome: "complete", change_note: NOTE, summary: "Review complete.", founder_check: CHECK });
+    expect((await t.item("APP-1")).status).toBe("needs-founder");
+    expect((await t.item("APP-2")).status).toBe("running");
+  });
+
+  it("starts the lane's next ticket while one waits only on their phone check", async () => {
+    await toGate();
+    await t.enqueue("APP-2", "Checkout", "reviewed");
+    // As on 28 Nov: APP-1 waits on their check; the lane no longer idles behind it.
+    expect((await t.item("APP-1")).status).toBe("needs-founder");
+    expect((await t.item("APP-2")).status).toBe("running");
+  });
+
+  it("ships an approved ticket ahead of new work, waiting for a free slot when six agents run", async () => {
+    await toGate();
+    // Five other lanes plus APP-2 behind APP-1 fill all six running slots.
+    for (const lane of ["B", "C", "D", "E", "F"]) await t.enqueue(`APP-${lane}`, lane, "reviewed");
+    await t.enqueue("APP-2", "Checkout", "reviewed");
+    await t.enqueue("APP-G", "G", "reviewed");
+    const running = async () => ((await t.state()) as FactoryState).items.filter((i) => i.status === "running").map((i) => i.key).sort();
+    expect(await running()).toHaveLength(6);
+    expect((await t.item("APP-G")).status).toBe("queued");
+    const entry = (await t.state()).inbox.find((candidate) => candidate.kind === "check")!;
+    await t.rpc("approve", { entryId: entry.id });
+    // Full: the approved ship waits for a slot, ahead of APP-G.
+    expect((await t.item("APP-1")).status).toBe("queued");
+    expect((await t.item("APP-1")).resumePending).toBe(true);
+    await t.harness.behavior.runCli(["cancel", "APP-B"], { projectId: PROJECT });
+    expect((await t.item("APP-1")).status).toBe("running");
+    expect(t.spawned.at(-1)!.title).toBe("Ship");
+    expect((await t.item("APP-G")).status).toBe("queued");
+  });
+
+  it("keeps their approval when the ship stage re-sends its check after merging", async () => {
+    await toGate();
+    const entry = (await t.state()).inbox.find((candidate) => candidate.kind === "check")!;
+    await t.rpc("approve", { entryId: entry.id });
+    // As APP-999's ship stage did on 25 Nov: merged, then reported with the check attached again.
+    await t.tool("factory_stage_done", (await t.item("APP-1")).threads.ship!, { outcome: "complete", change_note: NOTE, summary: "Merged in PR #2217.", founder_check: CHECK });
+    expect((await t.item("APP-1")).status).toBe("done");
+    expect((await t.item("APP-1")).founderCheck?.approved).toBe(true);
+    expect((await t.state()).inbox.filter((candidate) => candidate.kind === "check")).toEqual([]);
+  });
+
+  it("holds again when the ship stage sends a different check after their approval", async () => {
+    await toGate();
+    const entry = (await t.state()).inbox.find((candidate) => candidate.kind === "check")!;
+    await t.rpc("approve", { entryId: entry.id });
+    // As APP-1045's ship stage did on 28 Nov: their test ran another ticket's code, so it sent a fresh check.
+    const retry = { ...CHECK, now: "The reply names any day that could not change, and why." };
+    await t.tool("factory_stage_done", (await t.item("APP-1")).threads.ship!, { outcome: "complete", change_note: NOTE, summary: "Preflight done; the founder must retry before merging.", founder_check: retry });
+    const item = await t.item("APP-1");
+    expect(item.status).toBe("needs-founder");
+    expect(item.founderCheck?.approved).toBe(false);
+    expect((await t.state()).inbox.filter((candidate) => candidate.kind === "check")).toHaveLength(1);
+  });
+
+  it("withdraws an approval that no longer counts, even on an archived ticket", async () => {
+    await toGate();
+    const entry = (await t.state()).inbox.find((candidate) => candidate.kind === "check")!;
+    await t.rpc("approve", { entryId: entry.id });
+    const item = await t.item("APP-1");
+    t.host.bb.storage.database().prepare(`UPDATE items SET data = json_set(data, '$.status', 'archived') WHERE id = ?`).run(item.id);
+    const refused = await t.harness.behavior.runCli(["reopen-check", "APP-1"], { projectId: PROJECT });
+    expect(refused.exitCode).not.toBe(0);
+    expect(refused.stderr).toMatch(/--void/);
+    await t.harness.behavior.runCli(["reopen-check", "APP-1", "--void"], { projectId: PROJECT });
+    const back = await t.item("APP-1");
+    expect(back.status).toBe("needs-founder");
+    expect(back.founderCheck?.approved).toBe(false);
+    expect((await t.state()).inbox.filter((candidate) => candidate.kind === "check")).toHaveLength(1);
   });
 
   it("puts a ticket that left with an unapproved check back at the gate", async () => {
@@ -1189,6 +1613,38 @@ describe("the founder tries a visible change before it ships", () => {
     expect(await t.item("APP-1")).toMatchObject({ status: "running", stageIndex: 2 });
     // The ship thread that was running is no longer the ticket's stage.
     expect(await t.tool("factory_stage_done", "th_4", { outcome: "complete", change_note: NOTE, summary: "Merged." })).toContain("not the current stage");
+  });
+
+  it("returns a stopped ship to the builder's existing thread, keeps their approval, and reviews the rework (APP-986, 2 Dec 2026)", async () => {
+    const entry = await ownedToGate();
+    await t.rpc("approve", { entryId: entry.id });
+    expect(t.spawned.at(-1)!.title).toBe("Ship");
+    await t.tool("factory_stage_done", "th_4", { outcome: "blocked", summary: "Found a defect." });
+    const told = await t.tool("factory_message", "th_1", { to: "APP-1:build", message: "Fix the defect." });
+    expect(told).toContain("bb solo-factor return APP-1 --stage build");
+    await t.tool("factory_message", "th_1", { to: "APP-1:ship", message: "Stand down." });
+    expect(await t.item("APP-1")).toMatchObject({ status: "running", stageIndex: 3 });
+    const back = (...args: string[]) => t.harness.behavior.runCli(["return", "APP-1", ...args], { projectId: PROJECT });
+    expect((await back("--stage", "code-review")).stderr).toContain("rereview");
+    expect((await back("--stage", "ship")).stderr).toContain("only goes back");
+    expect((await back("--stage", "build")).stderr).toContain("is working");
+    await t.tool("factory_wait", "th_4", { reason: "builder rework", expected_minutes: 120 });
+    await t.emit("thread.idle", "th_4", { lastAssistantText: "Standing down." });
+    t.threadOverrides.set("th_2", { status: "idle", archivedAt: Date.now() });
+    expect((await back("--stage", "build")).stderr).toContain("restart");
+    t.threadOverrides.set("th_2", { status: "active" });
+    const [spawned, sent] = [t.spawned.length, t.sent.length];
+    expect((await back("--stage", "build")).exitCode).toBe(0);
+    // Nothing is started or interrupted, and their approval stands.
+    expect([t.spawned.length, t.sent.length]).toEqual([spawned, sent]);
+    expect(await t.item("APP-1")).toMatchObject({ status: "running", stageIndex: 1, working: true, waitingNote: null, reworked: true });
+    expect((await t.item("APP-1")).founderCheck).toMatchObject({ approved: true });
+    expect(await t.tool("factory_stage_done", "th_4", { outcome: "complete", change_note: NOTE, summary: "Merged." })).toContain("not the current stage");
+    await t.tool("factory_stage_done", "th_2", { outcome: "complete", change_note: NOTE, summary: "Fixed." });
+    expect(t.spawned.at(-1)!.title).toBe("Code review");
+    await t.tool("factory_stage_done", t.spawned.at(-1)!.id, { outcome: "complete", change_note: NOTE, summary: "Reviewed." });
+    expect(t.spawned.at(-1)!.title).toBe("Ship");
+    expect((await t.state()).inbox).toEqual([]);
   });
 
   it("takes notes they type in the owner's thread the same way, and lets the owner hand the check back unchanged", async () => {
@@ -1337,6 +1793,71 @@ describe("the founder tries a visible change before it ships", () => {
     expect((await t.item("APP-964")).waitingOn).toEqual([]);
   });
 
+  it("starts a waiting ticket when its blocker finishes here, and holds a later ticket that reaches the front with its blocker open", async () => {
+    const sync = () =>
+      t.harness.behavior.runCli(["sync", JSON.stringify({ lanes: [
+        { name: "Weekly", items: [{ key: "APP-1047", title: "Checker", pipeline: "reviewed" }] },
+        // As Lane 1 on 25 Nov: APP-1052 is not the lead, but is blocked by APP-1047 in another lane.
+        { name: "Onboarding", items: [{ key: "APP-1054", title: "Cap", pipeline: "reviewed" }, { key: "APP-1052", title: "Plan change", pipeline: "reviewed", waitingOn: ["APP-1047"] }] },
+      ] })], { projectId: PROJECT });
+    await sync();
+    const finish = async (key: string) => {
+      for (let step = 0; step < 6 && (await t.item(key)).status !== "done"; step++) {
+        await t.harness.behavior.runCli(["advance", key, "--summary", "Shipped."], { projectId: PROJECT });
+      }
+    };
+    // APP-1054 finishes first: APP-1052 reaches the front and is held, since APP-1047 is still open.
+    await finish("APP-1054");
+    expect((await t.item("APP-1054")).status).toBe("done");
+    expect((await t.item("APP-1052")).status).toBe("queued");
+    // APP-1047 merges: APP-1052 starts without waiting for another sync.
+    await finish("APP-1047");
+    expect((await t.item("APP-1052")).status).toBe("running");
+  });
+
+  it("skips a lane's blocked ticket and starts the next free one, still one at a time", async () => {
+    await t.harness.behavior.runCli(["sync", JSON.stringify({ lanes: [
+      { name: "Goals", items: [{ key: "APP-982", title: "Checker", pipeline: "reviewed" }] },
+      // As Lane 3 on 25 Nov: its first ticket waits on another lane; the rest are free.
+      { name: "Weekly", items: [
+        { key: "APP-1047", title: "Blocked", pipeline: "reviewed", waitingOn: ["APP-982"] },
+        { key: "APP-1048", title: "Free", pipeline: "reviewed" },
+        { key: "APP-1049", title: "Also free", pipeline: "reviewed" },
+      ] },
+    ] })], { projectId: PROJECT });
+    expect((await t.item("APP-1047")).status).toBe("queued");
+    expect((await t.item("APP-1048")).status).toBe("running");
+    expect((await t.item("APP-1049")).status).toBe("queued");
+    const finish = async (key: string) => {
+      for (let step = 0; step < 6 && (await t.item(key)).status !== "done"; step++) {
+        await t.harness.behavior.runCli(["advance", key, "--summary", "Shipped."], { projectId: PROJECT });
+      }
+    };
+    // Its blocker lands while APP-1048 still runs: the lane stays at one ticket.
+    await finish("APP-982");
+    expect((await t.item("APP-1047")).status).toBe("queued");
+    // APP-1048 lands: the lane's first ticket, now free, goes before APP-1049.
+    await finish("APP-1048");
+    expect((await t.item("APP-1047")).status).toBe("running");
+    expect((await t.item("APP-1049")).status).toBe("queued");
+  });
+
+  it("keeps Later tickets at the bottom of their lane, wherever the schedule put them", async () => {
+    // As Lane 1 on 26 Nov: APP-964 was scheduled after two Later tickets and could not move past them.
+    await t.harness.behavior.runCli(["sync", JSON.stringify({ lanes: [{ name: "Onboarding", items: [
+      { key: "APP-406", title: "Running", pipeline: "reviewed" },
+      { key: "APP-1052", title: "Waiting", pipeline: "reviewed" },
+      { key: "APP-838", title: "Later one", pipeline: "reviewed", parked: true },
+      { key: "APP-840", title: "Later two", pipeline: "reviewed", parked: true },
+      { key: "APP-964", title: "Team note", pipeline: "reviewed" },
+    ] }] })], { projectId: PROJECT });
+    const order = async () => ((await t.state()) as FactoryState).items.filter((i) => i.lane === "Onboarding").map((i) => i.key);
+    expect(await order()).toEqual(["APP-406", "APP-1052", "APP-964", "APP-838", "APP-840"]);
+    // Moving it up now passes the ticket above it, not a Later ticket.
+    await t.rpc("reorder", { itemId: (await t.item("APP-964")).id, direction: "up" });
+    expect(await order()).toEqual(["APP-406", "APP-964", "APP-1052", "APP-838", "APP-840"]);
+  });
+
   it("shows a ticket parked for later in its lane and never starts it", async () => {
     const sync = (items: unknown[]) =>
       t.harness.behavior.runCli(["sync", JSON.stringify({ lanes: [{ name: "Checkout", items }] })], { projectId: PROJECT });
@@ -1429,12 +1950,14 @@ describe("builder tiers", () => {
 });
 
 describe("falling back when a model's limit runs out", () => {
-  const limit = (threadId: string, resetsAtMs: number | null = Date.now() + 3_600_000) =>
+  let eventNumber = 0;
+  const limit = (threadId: string, resetsAtMs: number | null = Date.now() + 3_600_000, providerKey = "seven_day_fable") =>
     t.harness.behavior
       .emitThreadEvent("turn.failed", makeTurnFailedEvent({
         threadId,
+        requestId: `req_${++eventNumber}`,
         errorInfo: { category: "rate-limit", httpStatusCode: 429, providerCode: null },
-        rateLimits: resetsAtMs === null ? null : ({ windows: [{ resetsAtMs }] } as never),
+        rateLimits: resetsAtMs === null ? null : ({ kind: "subscription-window", windows: [{ resetsAtMs, status: "blocked", providerKey }] } as never),
       } as never) as never)
       .then(() => new Promise((resolve) => setTimeout(resolve, 20)));
   const withFallback = async () => {
@@ -1476,14 +1999,46 @@ describe("falling back when a model's limit runs out", () => {
     expect(t.spawned.at(-1)).toMatchObject({ title: "Execution", model: "claude-opus-5-5" });
   });
 
-  it("switches a thread once: a limit on the fallback too goes to the founder", async () => {
+  it("retries a turn the connection dropped, and tells the founder only when every retry fails", async () => {
+    await t.enqueue("APP-1", "Checkout", "reviewed");
+    const dropped = () =>
+      t.harness.behavior
+        .emitThreadEvent("turn.failed", makeTurnFailedEvent({ threadId: "th_1", errorInfo: { category: "connection-failed", httpStatusCode: null, providerCode: null } } as never) as never)
+        .then(() => t.emit("thread.failed", "th_1", { error: null }))
+        .then(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    // As on 28 Nov: their internet went down; the stage is retried, not failed.
+    await dropped();
+    expect(t.retried).toEqual(["th_1"]);
+    expect((await t.item("APP-1")).status).toBe("running");
+    expect((await t.state()).inbox).toEqual([]);
+    for (let n = 0; n < 4; n += 1) await dropped();
+    expect(t.retried).toHaveLength(5);
+    // Once the transient retry budget is exhausted, the Architect takes over.
+    await dropped();
+    expect(t.retried).toHaveLength(5);
+    expect((await t.state()).inbox).toEqual([]);
+    expect((await t.item("APP-1")).status).toBe("failed");
+    expect(t.spawned.at(-1)).toMatchObject({ title: "Architect", prompt: expect.stringContaining("bb thread retry th_1") });
+  });
+
+  it("fails a turn at once when the error is not a dropped connection", async () => {
+    await t.enqueue("APP-1", "Checkout", "reviewed");
+    await t.harness.behavior.emitThreadEvent("turn.failed", makeTurnFailedEvent({ threadId: "th_1", errorInfo: { category: "bad-request", httpStatusCode: 400, providerCode: null } } as never) as never);
+    await t.emit("thread.failed", "th_1", { error: "bad request" });
+    expect(t.retried).toEqual([]);
+    expect((await t.state()).inbox).toEqual([]);
+    expect((await t.item("APP-1")).status).toBe("failed");
+  });
+
+  it("switches a thread once and routes an unhandled fallback failure to the Architect", async () => {
     await withFallback();
     await t.enqueue("APP-1", "Checkout", "reviewed");
     await limit("th_1");
     await limit("th_1");
     expect(t.updated).toHaveLength(1);
     await t.emit("thread.failed", "th_1", { error: "usage limit reached" });
-    expect((await t.state()).inbox[0]).toMatchObject({ kind: "failed" });
+    expect((await t.state()).inbox).toEqual([]);
+    expect((await t.item("APP-1")).status).toBe("failed");
   });
 
   it("hands a stage to a new thread on another provider, in the same worktree, with a handover", async () => {
@@ -1499,8 +2054,8 @@ describe("falling back when a model's limit runs out", () => {
       },
     });
     await t.enqueue("APP-1", "Checkout", "reviewed");
-    await t.emit("thread.failed", "th_1", { error: "usage limit reached" });
     await limit("th_1");
+    await t.emit("thread.failed", "th_1", { error: "usage limit reached" });
 
     // A thread cannot change provider: nothing is switched in place.
     expect(t.updated).toEqual([]);
@@ -1517,7 +2072,7 @@ describe("falling back when a model's limit runs out", () => {
     // The new thread reports for the stage; the old one no longer can.
     await t.tool("factory_stage_done", "th_2", { outcome: "complete", change_note: NOTE, summary: "Built." });
     expect(t.spawned.at(-1)!.title).toBe("Code review");
-    // A limit on the fallback as well goes to the founder, not back and forth.
+    // New work starts on the available backup until the primary reset.
     await t.enqueue("APP-2", "Plan", "reviewed");
     expect(t.spawned.at(-1)).toMatchObject({ title: "Execution", providerId: "codex" });
   });
@@ -1539,6 +2094,97 @@ describe("falling back when a model's limit runs out", () => {
     expect(t.spawned.at(-1)).toMatchObject({ id: "th_2", title: "Architect", providerId: "codex", model: "gpt-sol", pinned: false });
     expect(t.spawned.at(-1)!.prompt).toContain("bb thread log th_1");
     expect((await t.state()).agents.find((agent) => agent.agentId === "architect")!.threadId).toBe("th_2");
+  });
+
+  it("keeps the Architect on Claude, switching Fable to Opus and parking the same Opus turn at a shared limit", async () => {
+    await t.harness.behavior.runCli(["role", "architect", "--provider", "claude-code", "--model", "fable",
+      "--fallback-model", "opus", "--when-exhausted", "wait"], { projectId: PROJECT });
+    await t.rpc("startAgent", { projectId: PROJECT, agentId: "architect" });
+    await limit("th_1");
+    expect(t.updated).toContainEqual({ threadId: "th_1", model: "opus" });
+    const reset = Date.now() + 2 * 60 * 60 * 1000;
+    await limit("th_1", reset, "five_hour");
+    expect(t.spawned).toHaveLength(1);
+    expect(t.quotaRetries).toEqual([{ threadId: "th_1", turnRequestId: `req_${eventNumber}`,
+      sendAt: reset + 30_000, reason: "Resume after the subscription limit resets" }]);
+    expect((await t.state()).inbox).toHaveLength(0);
+  });
+
+  it("queues Claude's text-only five-hour reset for the exact failed turn, without switching models or opening the inbox", async () => {
+    await withFallback();
+    await t.harness.behavior.runCli(["role", "build", "--when-exhausted", "wait"], { projectId: PROJECT });
+    await t.enqueue("APP-1", "Checkout", "reviewed");
+    const now = Date.parse("2026-12-02T02:55:00Z");
+    const time = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      t.quotaFailures.set("th_1", {
+        requestId: `req_${eventNumber + 1}`,
+        detail: "You've hit your 5-hour limit · resets 10:10pm (America/New_York)",
+      });
+      await limit("th_1", null);
+      await t.emit("thread.failed", "th_1", { error: null });
+      expect(t.updated).toHaveLength(0);
+      expect(t.quotaRetries).toEqual([{
+        threadId: "th_1", turnRequestId: `req_${eventNumber}`,
+        sendAt: Date.parse("2026-12-02T03:10:30Z"), reason: "Resume after the subscription limit resets",
+      }]);
+      expect((await t.item("APP-1")).status).toBe("running");
+      expect((await t.state()).inbox).toEqual([]);
+    } finally {
+      time.mockRestore();
+    }
+  });
+
+  it("wakes only recorded Claude quota waits after an account switch, with or without a scheduled reset", async () => {
+    await t.harness.behavior.runCli(["role", "build", "--provider", "claude-code", "--model", "fable",
+      "--fallback-model", "opus", "--when-exhausted", "wait"], { projectId: PROJECT });
+    await t.harness.behavior.runCli(["role", "observer", "--provider", "codex", "--model", "sol", "--when-exhausted", "wait"], { projectId: PROJECT });
+    await t.rpc("enqueue", { projectId: PROJECT, key: "APP-1", title: "First", pipeline: "reviewed", brief: "", lane: "A" });
+    await t.rpc("enqueue", { projectId: PROJECT, key: "APP-2", title: "Second", pipeline: "reviewed", brief: "", lane: "B" });
+    await t.rpc("startAgent", { projectId: PROJECT, agentId: "observer" });
+    for (const id of ["th_1", "th_2", "th_3"]) t.threadOverrides.set(id, { status: "error" });
+    await limit("th_1", Date.now() + 600_000, "five_hour");
+    expect(t.updated).toHaveLength(0);
+    await t.emit("thread.failed", "th_1", { error: "rate limit" });
+    expect((await t.item("APP-1")).waitingNote).toContain("Waiting for usage to reset (retry at");
+    expect((await t.state()).inbox).toHaveLength(0);
+    await limit("th_2");
+    await limit("th_2", null);
+    const unknownRequest = `req_${eventNumber}`;
+    await limit("th_3", null);
+    const refused = await t.harness.behavior.runCli(["quota", "wake-claude"], { projectId: PROJECT, threadId: "th_3" });
+    expect(refused.exitCode).toBe(1);
+    const wake = await t.harness.behavior.runCli(["quota", "wake-claude", "--json"], { projectId: PROJECT });
+    expect(JSON.parse(wake.stdout!).resumed.sort()).toEqual(["th_1", "th_2"]);
+    expect(t.stopped.sort()).toEqual(["th_1", "th_2"]);
+    expect(t.releasedQuotaRows).toEqual(["queued_1", "queued_2"]);
+    expect(t.quotaRetries.find((retry) => retry.threadId === "th_2")).toMatchObject({ turnRequestId: unknownRequest, sendAt: expect.any(Number) });
+    const remaining = await t.harness.behavior.runCli(["quota", "status", "--json"], { projectId: PROJECT });
+    expect(JSON.parse(remaining.stdout!)).toEqual([expect.objectContaining({ threadId: "th_3", providerId: "codex" })]);
+  });
+
+  it("queues a failed stage report behind the Architect's own reset retry", async () => {
+    await t.harness.behavior.runCli(["role", "architect", "--provider", "claude-code", "--when-exhausted", "wait"], { projectId: PROJECT });
+    const architect = await t.rpc<{ threadId: string }>("startAgent", { projectId: PROJECT, agentId: "architect" });
+    await t.enqueue("APP-1", "Checkout", "reviewed");
+    const reset = Date.now() + 3_600_000;
+    await limit(architect.threadId, reset, "five_hour");
+    await t.emit("thread.failed", "th_2", { error: "provider unavailable" });
+
+    expect(t.quotaRetries[0]).toMatchObject({ threadId: architect.threadId, sendAt: reset + 30_000 });
+    expect(t.sent.at(-1)).toMatchObject({ threadId: architect.threadId, sendAt: reset + 60_000 });
+    expect((await t.state()).inbox).toEqual([]);
+  });
+
+  it("cancels a parked retry when the founder cancels its ticket", async () => {
+    await t.harness.behavior.runCli(["role", "build", "--provider", "claude-code", "--when-exhausted", "wait"], { projectId: PROJECT });
+    await t.enqueue("APP-1", "Checkout", "reviewed");
+    await limit("th_1", Date.now() + 3_600_000, "five_hour");
+    expect(t.quotaRetries).toHaveLength(1);
+    await t.rpc("cancel", { itemId: (await t.item("APP-1")).id });
+    expect(t.harness.inspection.sdk.callsTo("threads.queuedMessages.delete")).toHaveLength(1);
+    const waits = await t.harness.behavior.runCli(["quota", "status", "--json"], { projectId: PROJECT });
+    expect(JSON.parse(waits.stdout!)).toEqual([]);
   });
 
   it("leaves a role with no fallback alone", async () => {
@@ -1724,6 +2370,517 @@ describe("configuration and CLI", () => {
   });
 });
 
+describe("a ticket's own blockers and plan review", () => {
+  /** Ticket files in a temporary vault: key → [status, blocked_by, plan text or null]. */
+  const vault = async (tickets: Record<string, [string, string[], string | null]>) => {
+    const root = join(mkdtempSync(join(tmpdir(), "vault-")), "Tickets");
+    const write = (key: string, [status, blockedBy, plan]: [string, string[], string | null]) => {
+      const folder = join(root, `${key} - Title of ${key}`);
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(folder, "ticket.md"), `---\nkey: ${key}\ntitle: Title of ${key}\ntype: feature\nstatus: ${status}\npriority: normal\nrank: 1000\nblocked_by: [${blockedBy.join(", ")}]\ncreated: 2026-11-29\n---\n\n## Product impact\n\nx\n`);
+      if (plan !== null) writeFileSync(join(folder, "plan.md"), plan);
+    };
+    for (const [key, spec] of Object.entries(tickets)) write(key, spec);
+    const config = ((await t.state()) as FactoryState).config;
+    await t.rpc("saveConfig", { projectId: PROJECT, config: { ...config, ticketsPath: root } });
+    return write;
+  };
+
+  it("holds a ticket with open blockers before any stage, skips plan review for a reviewed plan, and holds a build for a blocker added later", async () => {
+    const write = await vault({
+      "APP-10": ["backlog", ["APP-11", "APP-12"], "# Plan\n\n**PLAN REVIEWED**\n"],
+      "APP-11": ["backlog", [], null],
+      "APP-12": ["done", [], null],
+      "APP-20": ["backlog", ["APP-11"], "# Plan\n\nNot reviewed yet. The plan reviewed line comes later.\n"],
+      "APP-21": ["backlog", [], "# Plan\n"],
+      "APP-30": ["backlog", [], "Status: PLAN REVIEWED\n"],
+    });
+    // A reviewed plan starts at the build, and waits on its one open blocker (APP-1095).
+    await t.rpc("enqueue", { projectId: PROJECT, key: "APP-10", title: "Title of APP-10", brief: "", lane: "A" });
+    expect(await t.item("APP-10")).toMatchObject({ pipeline: "reviewed", status: "queued", waitingOn: ["APP-11"] });
+    // A reviewed plan with no blockers builds at once.
+    await t.rpc("enqueue", { projectId: PROJECT, key: "APP-30", title: "Title of APP-30", brief: "", lane: "C" });
+    expect(await t.item("APP-30")).toMatchObject({ pipeline: "reviewed", status: "running" });
+    // An open blocker holds the whole ticket: not even plan review starts (founder, 30 Nov 2026: APP-840 behind APP-838).
+    await t.enqueue("APP-20", "B", "planned");
+    expect(await t.item("APP-20")).toMatchObject({ status: "queued", stageIndex: 0, waitingOn: ["APP-11"] });
+    expect((await t.item("APP-20")).threads["plan-review"]).toBeUndefined();
+    // A blocker recorded after plan review began still holds the build.
+    await t.enqueue("APP-21", "D", "planned");
+    const review = (await t.item("APP-21")).threads["plan-review"]!;
+    write("APP-21", ["backlog", ["APP-11"], "# Plan\n"]);
+    await t.tool("factory_stage_done", review, { outcome: "complete", change_note: NOTE, summary: "Plan reviewed." });
+    expect(await t.item("APP-21")).toMatchObject({ status: "queued", stageIndex: 1, waitingOn: ["APP-11"] });
+    expect((await t.item("APP-21")).threads.build).toBeUndefined();
+    expect(t.sent.some((m) => m.threadId === review && m.text.includes("build waits until APP-11 is done"))).toBe(true);
+    // A small bug does not ride with a ticket that is waiting.
+    await t.enqueue("APP-71", "B", "small-bug");
+    expect((await t.item("APP-20")).riders).toEqual([]);
+    expect((await t.item("APP-71")).status).toBe("running");
+    // APP-11 closes: the waiting tickets go.
+    write("APP-11", ["done", [], null]);
+    await t.harness.behavior.runCli(["tracker-sync"], { projectId: PROJECT });
+    expect(await t.item("APP-10")).toMatchObject({ status: "running", waitingOn: [] });
+    expect(await t.item("APP-21")).toMatchObject({ status: "running", stageIndex: 1 });
+    // APP-20's lane is busy with the small bug that would not ride; it starts once that ships.
+    expect(await t.item("APP-20")).toMatchObject({ status: "queued", stageIndex: 0, waitingOn: [] });
+    await t.tool("factory_stage_done", (await t.item("APP-71")).threads.fix!, { outcome: "complete", change_note: NOTE, summary: "Merged in PR #9." });
+    expect(await t.item("APP-20")).toMatchObject({ status: "running", stageIndex: 0 });
+    expect((await t.item("APP-20")).threads["plan-review"]).toBeDefined();
+  });
+});
+
+describe("following the tracker", () => {
+  const tracker = async (states: Record<string, string>) => {
+    const config = ((await t.state()) as FactoryState).config;
+    await t.rpc("saveConfig", { projectId: PROJECT, config: { ...config, trackerStatesCommand: `printf '%s' '${JSON.stringify(states)}'; true` } });
+    return t.harness.behavior.runCli(["tracker-sync"], { projectId: PROJECT });
+  };
+
+  it("never calls a ticket merged without a PR, and a finished ticket canceled in the tracker is canceled", async () => {
+    await t.enqueue("APP-1", "Checkout", "planned");
+    await t.enqueue("APP-71", "", "small-bug");
+    expect((await t.item("APP-1")).riders.map((r) => r.key)).toEqual(["APP-71"]);
+    await t.tool("factory_stage_done", "th_1", { outcome: "complete", change_note: NOTE, summary: "Plan reviewed." });
+    await t.tool("factory_stage_done", "th_2", { outcome: "complete", change_note: NOTE, summary: "Built." });
+    await t.tool("factory_stage_done", "th_3", { outcome: "complete", change_note: NOTE, summary: "Reviewed." });
+    // As APP-1050 on 29 Nov: ship merged only its rider, APP-71, in PR #2272.
+    await t.tool("factory_stage_done", (await t.item("APP-1")).threads.ship!, { outcome: "complete", change_note: NOTE, summary: "Shipped APP-71 alone in PR #2272; APP-1 itself was canceled." });
+    expect(await t.item("APP-1")).toMatchObject({ status: "done", pr: 2272 });
+    // The tracker says APP-1 was canceled: it shows as canceled, and its rider is not queued again.
+    const cli = await tracker({ "APP-1": "cancelled", "APP-71": "done" });
+    expect(cli.stdout).toContain("APP-1: finished here but canceled in the tracker");
+    expect((await t.item("APP-1")).status).toBe("cancelled");
+    expect(((await t.state()) as FactoryState).items.filter((i) => i.key === "APP-71")).toEqual([]);
+  });
+
+  it("cancelling a finished ticket does not send its riders back into the queue", async () => {
+    await t.enqueue("APP-1", "Checkout", "planned");
+    await t.enqueue("APP-71", "", "small-bug");
+    await t.tool("factory_stage_done", "th_1", { outcome: "complete", change_note: NOTE, summary: "Plan reviewed." });
+    await t.tool("factory_stage_done", "th_2", { outcome: "complete", change_note: NOTE, summary: "Built." });
+    await t.tool("factory_stage_done", "th_3", { outcome: "complete", change_note: NOTE, summary: "Reviewed." });
+    await t.tool("factory_stage_done", (await t.item("APP-1")).threads.ship!, { outcome: "complete", change_note: NOTE, summary: "Merged in PR #2300." });
+    await t.harness.behavior.runCli(["cancel", "APP-1"], { projectId: PROJECT });
+    expect((await t.item("APP-1")).status).toBe("cancelled");
+    expect(((await t.state()) as FactoryState).items.filter((i) => i.key === "APP-71")).toEqual([]);
+  });
+
+  it("closes a ticket cancelled in the tracker, clearing what it asked the founder", async () => {
+    await t.enqueue("APP-1", "Checkout", "planned");
+    await t.tool("factory_ask_founder", "th_1", { kind: "decision", question: "Build it at all?", options: ["Yes", "No"] });
+    await t.emit("thread.idle", "th_1", { lastAssistantText: "Asked the founder." });
+    expect((await t.state()).inbox).toHaveLength(1);
+    const cli = await tracker({ "APP-1": "cancelled" });
+    expect(cli.stdout).toContain("APP-1: cancelled in the tracker");
+    expect((await t.item("APP-1")).status).toBe("cancelled");
+    expect((await t.state()).inbox).toEqual([]);
+    expect(t.sent.at(-1)).toMatchObject({ threadId: "th_1" });
+    expect(t.sent.at(-1)!.text).toContain("was cancelled in the tracker");
+  });
+
+  it("moves a ticket merged outside the factory to Done, but never overtakes an agent mid-turn", async () => {
+    await t.enqueue("APP-1", "Checkout", "reviewed");
+    await t.emit("thread.active", "th_1");
+    expect((await tracker({ "APP-1": "done" })).stdout).toContain("still open");
+    expect((await t.item("APP-1")).status).toBe("running");
+    await t.emit("thread.idle", "th_1", { lastAssistantText: "Merged by hand." });
+    expect((await tracker({ "APP-1": "done" })).stdout).toContain("APP-1: done in the tracker");
+    expect((await t.item("APP-1")).status).toBe("done");
+  });
+
+  it("holds a wait on a ticket cancelled here until the tracker closes it", async () => {
+    // As APP-1024 on 26 Nov: it waits on APP-1015, cancelled in the factory but still open in Linear.
+    await t.harness.behavior.runCli(["sync", JSON.stringify({ lanes: [
+      { name: "Other", items: [{ key: "APP-1015", title: "Rides with 406", pipeline: "reviewed", parked: true }] },
+      { name: "Weekly", items: [{ key: "APP-1024", title: "Aims", pipeline: "reviewed", waitingOn: ["APP-1015"] }] },
+    ] })], { projectId: PROJECT });
+    await t.harness.behavior.runCli(["cancel", "APP-1015"], { projectId: PROJECT });
+    await t.harness.behavior.runCli(["sync", JSON.stringify({ lanes: [{ name: "Weekly", items: [{ key: "APP-1024", title: "Aims", pipeline: "reviewed", waitingOn: ["APP-1015"] }] }] })], { projectId: PROJECT });
+    expect((await t.item("APP-1024")).status).toBe("queued");
+    expect((await tracker({ "APP-1015": "open" })).stdout).toContain("still open");
+    expect((await t.item("APP-1024")).status).toBe("queued");
+    const cli = await tracker({ "APP-1015": "done", "APP-1024": "open" });
+    expect(cli.stdout).toContain("APP-1024: no longer waits on APP-1015");
+    expect((await t.item("APP-1024")).status).toBe("running");
+  });
+
+  it("reads ticket files instead of the tracker command once the project keeps its tickets here", async () => {
+    const root = mkdtempSync(join(tmpdir(), "vault-"));
+    mkdirSync(join(root, "Tickets"));
+    await t.harness.behavior.runCli(["tickets-config", "--path", join(root, "Tickets"), "--prefix", "APP"], { projectId: PROJECT });
+    await t.harness.behavior.runCli(["ticket", "new", "--type", "bug", "--title", "One", "--priority", "high"], { projectId: PROJECT });
+    await t.harness.behavior.runCli(["ticket", "new", "--type", "bug", "--title", "Two", "--priority", "high"], { projectId: PROJECT });
+    await t.enqueue("APP-1", "Checkout", "planned");
+    await t.enqueue("APP-2", "Other", "planned");
+    await t.emit("thread.idle", "th_1", { lastAssistantText: "Paused." });
+    await t.emit("thread.idle", "th_2", { lastAssistantText: "Paused." });
+    // The command would say both are done; the files say only APP-1 is canceled.
+    await t.harness.behavior.runCli(["ticket", "set", "APP-1", "--status", "canceled"], { projectId: PROJECT });
+    const cli = await tracker({ "APP-1": "done", "APP-2": "done" });
+    expect(cli.stdout).toContain("APP-1: cancelled in the tracker");
+    expect((await t.item("APP-1")).status).toBe("cancelled");
+    expect((await t.item("APP-2")).status).not.toBe("done");
+  });
+
+  it("marks a ticket and the small bug riding with it done when its ship stage finishes", async () => {
+    const root = mkdtempSync(join(tmpdir(), "vault-"));
+    mkdirSync(join(root, "Tickets"));
+    await t.harness.behavior.runCli(["tickets-config", "--path", join(root, "Tickets"), "--prefix", "APP"], { projectId: PROJECT });
+    for (const [type, title] of [["feature", "Outcome"], ["small-bug", "Typo"], ["bug", "Untouched"]]) {
+      await t.harness.behavior.runCli(["ticket", "new", "--type", type, "--title", title, "--priority", "high"], { projectId: PROJECT });
+    }
+    await t.enqueue("APP-1", "Checkout", "planned");
+    await t.harness.behavior.runCli(["enqueue", "APP-2", "Typo", "--lane", "Checkout", "--pipeline", "small-bug"], { projectId: PROJECT });
+    expect((await t.item("APP-1")).riders.map((rider) => rider.key)).toEqual(["APP-2"]);
+    await t.tool("factory_stage_done", "th_1", { outcome: "complete", change_note: NOTE, summary: "Plan reviewed." });
+    await t.tool("factory_stage_done", "th_2", { outcome: "complete", change_note: NOTE, summary: "Built." });
+    await t.tool("factory_stage_done", "th_3", { outcome: "complete", change_note: NOTE, summary: "Reviewed." });
+    expect((await t.item("APP-1")).status).not.toBe("done");
+    await t.tool("factory_stage_done", "th_4", { outcome: "complete", summary: "Merged https://github.com/gmemmanuel/justus/pull/2250 at abc123." });
+    expect((await t.item("APP-1")).status).toBe("done");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const list = JSON.parse((await t.harness.behavior.runCli(["ticket", "list", "--all", "--json"], { projectId: PROJECT })).stdout!).tickets;
+    const byKey = Object.fromEntries(list.map((ticket: { key: string; status: string; pr: number | null }) => [ticket.key, ticket]));
+    expect(byKey["APP-1"]).toMatchObject({ status: "done", pr: 2250 });
+    expect(byKey["APP-2"]).toMatchObject({ status: "done", pr: 2250 });
+    expect(byKey["APP-3"]).toMatchObject({ status: "filed", pr: null });
+    const shown = (await t.harness.behavior.runCli(["ticket", "show", "APP-1"], { projectId: PROJECT })).stdout!;
+    expect(shown).toContain("Factory: status filed → done; pull request #2250.");
+  });
+
+  it("leaves a ticket open when its pipeline finishes with no pull request in the report, as a lone small bug's fix stage did", async () => {
+    const root = mkdtempSync(join(tmpdir(), "vault-"));
+    mkdirSync(join(root, "Tickets"));
+    await t.harness.behavior.runCli(["tickets-config", "--path", join(root, "Tickets"), "--prefix", "APP"], { projectId: PROJECT });
+    await t.harness.behavior.runCli(["ticket", "new", "--type", "small-bug", "--title", "Fallback aim", "--priority", "urgent"], { projectId: PROJECT });
+    await t.enqueue("APP-1", "Checkout", "small-bug");
+    await t.tool("factory_stage_done", "th_1", { outcome: "complete", summary: "Fix complete on pushed branch bb/fix at 0f09145c4. Ready for the factory Ship stage." });
+    expect((await t.item("APP-1")).status).toBe("done");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const shown = (await t.harness.behavior.runCli(["ticket", "show", "APP-1"], { projectId: PROJECT })).stdout!;
+    expect(shown).toContain("status: filed");
+    expect(shown).toContain("names no pull request, so this ticket stays open");
+  });
+
+  it("leaves tickets alone when the tracker says open, or says nothing", async () => {
+    await t.enqueue("APP-1", "Checkout", "reviewed");
+    await tracker({ "APP-1": "open" });
+    await tracker({});
+    expect((await t.item("APP-1")).status).toBe("running");
+  });
+});
+
+describe("the founder moves tickets from the ticket panel", () => {
+  async function vault() {
+    const root = mkdtempSync(join(tmpdir(), "vault-"));
+    mkdirSync(join(root, "Tickets"));
+    await t.harness.behavior.runCli(["tickets-config", "--path", join(root, "Tickets"), "--prefix", "APP"], { projectId: PROJECT });
+    for (const [type, title] of [["feature", "Running"], ["feature", "Waiting"], ["small-bug", "Typo"], ["feature", "Also waiting"], ["small-bug", "Label"]]) {
+      await t.harness.behavior.runCli(["ticket", "new", "--type", type!, "--title", title!, "--priority", "high"], { projectId: PROJECT });
+    }
+  }
+  const status = async (key: string) => ((await t.rpc("ticket", { projectId: PROJECT, key })) as { ticket: { status: string } }).ticket.status;
+
+  it("keeps a started ticket on the Board and says why; a waiting one leaves its lane, and its small bug finds another ride", async () => {
+    await vault();
+    await t.enqueue("APP-1", "Checkout", "planned");
+    await t.tool("factory_stage_done", "th_1", { outcome: "complete", change_note: NOTE, summary: "Plan reviewed." });
+    await t.enqueue("APP-2", "Checkout", "planned");
+    await t.enqueue("APP-3", "Checkout", "small-bug");
+    expect((await t.item("APP-2")).riders.map((rider) => rider.key)).toEqual(["APP-3"]);
+
+    // APP-1 is being built: the panel says so in one line, and refuses the move.
+    const detail = (await t.rpc("ticket", { projectId: PROJECT, key: "APP-1" })) as { hold: string | null };
+    expect(detail.hold).toBe("APP-1 is in Execution in the Factory, so it stays on the Board until that finishes or is stopped from its thread.");
+    await expect(t.rpc("ticketUpdate", { projectId: PROJECT, key: "APP-1", status: "backlog", shelf: "product" })).rejects.toThrow(/stays on the Board/);
+    expect(await status("APP-1")).toBe("filed");
+    expect((await t.item("APP-1")).status).toBe("running");
+    // Moving to filed is no move off the Board, so it is allowed.
+    expect(((await t.rpc("ticket", { projectId: PROJECT, key: "APP-2" })) as { hold: string | null }).hold).toBeNull();
+
+    // APP-2 waits: parked by them, it leaves the lane at once, and APP-3 runs alone (APP-1 is past its build).
+    await t.rpc("ticketUpdate", { projectId: PROJECT, key: "APP-2", status: "later" });
+    expect(await status("APP-2")).toBe("later");
+    expect((await t.item("APP-2")).status).toBe("cancelled");
+    expect(await t.item("APP-3")).toMatchObject({ pipeline: "small-bug", lane: "Checkout", status: "queued" });
+    const board = (await t.state()).items.filter((item) => item.status !== "cancelled").map((item) => item.key);
+    expect(board).toEqual(["APP-1", "APP-3"]);
+  });
+
+  it("takes a small bug off a waiting ticket's ride, and refuses one riding with a started ticket", async () => {
+    await vault();
+    await t.enqueue("APP-1", "Checkout", "planned");
+    await t.enqueue("APP-4", "Checkout", "planned");
+    await t.tool("factory_stage_done", "th_1", { outcome: "complete", change_note: NOTE, summary: "Plan reviewed." });
+    await t.enqueue("APP-5", "Checkout", "small-bug");
+    expect((await t.item("APP-4")).riders.map((rider) => rider.key)).toEqual(["APP-5"]);
+    await t.rpc("ticketUpdate", { projectId: PROJECT, key: "APP-5", status: "canceled" });
+    expect((await t.item("APP-4")).riders).toEqual([]);
+    expect(await status("APP-5")).toBe("canceled");
+
+    await t.enqueue("APP-3", "Other", "planned");
+    await t.harness.behavior.runCli(["enqueue", "APP-2", "Waiting", "--lane", "Other", "--pipeline", "small-bug"], { projectId: PROJECT });
+    expect((await t.item("APP-3")).riders.map((rider) => rider.key)).toEqual(["APP-2"]);
+    const hold = ((await t.rpc("ticket", { projectId: PROJECT, key: "APP-2" })) as { hold: string | null }).hold;
+    expect(hold).toBe("APP-2 rides with APP-3, which the Factory is working on, so it stays on the Board until that finishes.");
+    await expect(t.rpc("ticketUpdate", { projectId: PROJECT, key: "APP-2", status: "done" })).rejects.toThrow(/rides with APP-3/);
+  });
+
+  it("files a ticket from the New ticket form, signed by the founder", async () => {
+    await vault();
+    const row = (await t.rpc("ticketCreate", {
+      projectId: PROJECT,
+      type: "bug",
+      title: "Week tab shows last week's aim",
+      priority: "urgent",
+      status: "backlog",
+      shelf: "bugs",
+      project: "Weekly planning",
+      productImpact: "Users see **last** week's aim.",
+      definitionOfDone: "- This week's aim shows",
+      details: "",
+    })) as { key: string; status: string; shelf: string | null; project: string | null };
+    expect(row).toMatchObject({ key: "APP-6", status: "backlog", shelf: "bugs", project: "Weekly planning" });
+    const shown = (await t.harness.behavior.runCli(["ticket", "show", "APP-6"], { projectId: PROJECT })).stdout!;
+    expect(shown).toContain("## Product impact\n\nUsers see **last** week's aim.\n\n## Definition of done\n\n- This week's aim shows\n\n## Details");
+    expect(shown).toContain("Founder: Filed (bug, urgent).");
+    await expect(t.rpc("ticketCreate", { projectId: PROJECT, type: "bug", title: "No category", priority: "low", status: "backlog", shelf: null, project: null, productImpact: "", definitionOfDone: "", details: "" })).rejects.toThrow();
+  });
+});
+
+describe("failed assessments", () => {
+  const start = async () => {
+    await t.harness.behavior.runCli(["role", "code-review", "--provider", "claude-code"], { projectId: PROJECT });
+    await t.enqueue("APP-1", "Checkout", "reviewed");
+    const packets = mkdtempSync(join(tmpdir(), "assessor-recovery-"));
+    writeFileSync(join(packets, "README.md"), "# Assessor brief");
+    writeFileSync(join(packets, "p-001.md"), "packet one");
+    writeFileSync(join(packets, "p-002.md"), "packet two");
+    await t.tool("factory_assess", "th_1", { packets_dir: packets });
+    const assessor = t.spawned.at(-1)!;
+    return { packets, assessor, workDir: /working folder is (\S+)\./.exec(assessor.prompt)![1]! };
+  };
+
+  const failOnLimit = async (threadId: string, requestId: string, attemptNumber: number) => {
+    t.quotaFailures.set(threadId, { requestId, detail: "You've hit your 5-hour limit · resets 3:10am (America/New_York)" });
+    await t.harness.behavior.emitThreadEvent("turn.failed", makeTurnFailedEvent({
+      threadId, requestId, attemptNumber, rateLimits: null,
+      errorInfo: { category: "rate-limit", httpStatusCode: 429, providerCode: "rate_limit_event" },
+    }));
+    await t.emit("thread.failed", threadId, { error: null });
+  };
+
+  it("tells the requester when the same assessor will retry, then delivers its verdicts", async () => {
+    const { packets, assessor, workDir } = await start();
+    const reset = Date.parse("2026-12-02T08:10:00Z");
+    const now = vi.spyOn(Date, "now").mockReturnValue(reset - 10 * 60_000);
+    try {
+      await failOnLimit(assessor.id, "req_assess_1", 1);
+      await failOnLimit(assessor.id, "req_assess_1", 1);
+      expect(t.quotaRetries).toEqual([{
+        threadId: assessor.id, turnRequestId: "req_assess_1",
+        sendAt: reset + 30_000, reason: "Resume after the subscription limit resets",
+      }]);
+      const report = t.sent.filter((message) => message.threadId === "th_1" && message.text.includes("assessor paused"));
+      expect(report).toHaveLength(1);
+      expect(report[0]!.text).toContain("reports a reset at");
+      expect(report[0]!.text).toContain("scheduled one retry");
+      expect(t.spawned).toHaveLength(2);
+      expect(t.archived).toEqual([]);
+      await t.emit("thread.idle", assessor.id);
+      expect(t.archived).toEqual([]);
+
+      await t.emit("thread.active", assessor.id);
+      for (const id of ["p-001", "p-002"]) writeFileSync(join(workDir, "verdicts", `${id}.json`), "{}");
+      await t.emit("thread.idle", assessor.id);
+      expect(readdirSync(join(packets, "verdicts")).sort()).toEqual(["p-001.json", "p-002.json"]);
+      expect(t.sent.at(-1)).toMatchObject({ threadId: "th_1", text: expect.stringContaining("2 verdict(s) copied") });
+      expect(t.archived).toEqual([assessor.id]);
+    } finally {
+      now.mockRestore();
+      rmSync(packets, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a second quota failure once and returns partial verdicts without another retry", async () => {
+    const { packets, assessor, workDir } = await start();
+    try {
+      await failOnLimit(assessor.id, "req_assess_1", 1);
+      await t.emit("thread.active", assessor.id);
+      writeFileSync(join(workDir, "verdicts", "p-001.json"), "{}");
+      await failOnLimit(assessor.id, "req_assess_2", 2);
+      await t.emit("thread.failed", assessor.id, { error: "duplicate" });
+      expect(t.quotaRetries).toHaveLength(1);
+      expect(t.sent.filter((message) => message.text.includes("assessor stopped"))).toHaveLength(1);
+      expect(t.sent.at(-1)).toMatchObject({ threadId: "th_1", text: expect.stringContaining("one automatic retry") });
+      expect(t.sent.at(-1)!.text).toContain("Missing verdicts for p-002");
+      expect(readdirSync(join(packets, "verdicts"))).toEqual(["p-001.json"]);
+      expect(t.archived).toEqual([assessor.id]);
+      expect((await t.state()).inbox).toEqual([]);
+    } finally {
+      rmSync(packets, { recursive: true, force: true });
+    }
+  });
+
+  it("reports other assessor failures promptly with their own reason", async () => {
+    const { packets, assessor } = await start();
+    try {
+      await t.emit("thread.failed", assessor.id, { error: "Provider rejected the request." });
+      expect(t.sent.at(-1)).toMatchObject({ threadId: "th_1", text: expect.stringContaining("Provider rejected the request.") });
+      expect(t.retried).toEqual([]);
+      expect(t.archived).toEqual([assessor.id]);
+      expect((await t.item("APP-1")).status).toBe("running");
+      expect((await t.state()).inbox).toEqual([]);
+    } finally {
+      rmSync(packets, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a restart with tickets in flight", () => {
+  it("restarts a dead stage in a fresh thread, reruns the current review, and replaces a dead owner", async () => {
+    await t.enqueue("APP-1", "Checkout", "planned");
+    await t.tool("factory_stage_done", "th_1", { outcome: "complete", change_note: NOTE, summary: "Plan reviewed." });
+    await t.tool("factory_stage_done", "th_2", { outcome: "complete", change_note: NOTE, summary: "Built." });
+    expect(t.spawned.at(-1)!.title).toBe("Code review");
+    // As APP-1024 after the 28 Nov outage: the review thread's session is gone.
+    await t.harness.behavior.runCli(["restart", "APP-1"], { projectId: PROJECT });
+    expect(t.spawned.at(-1)).toMatchObject({ title: "Code review", id: "th_4" });
+    expect(t.spawned.at(-1)!.prompt).toContain("previous thread for this stage stopped working");
+    expect((await t.item("APP-1")).threads["code-review"]).toBe("th_4");
+    // rereview at a review stage reruns that review, not plan review.
+    await t.harness.behavior.runCli(["rereview", "APP-1"], { projectId: PROJECT });
+    expect((await t.item("APP-1")).stageIndex).toBe(2);
+    expect(t.spawned.filter((s) => s.title === "Plan review" || s.title === "Issue owner")).toHaveLength(1);
+    // The owner's thread died: a new owner takes over, and anything waiting on them stays.
+    await t.tool("factory_stage_done", (await t.item("APP-1")).threads["code-review"]!, { outcome: "complete", change_note: NOTE, summary: "Reviewed.", founder_check: { before: "Two taps.", why: "One is enough.", now: "One tap.", account: "1006@t.qa / pw", steps: ["Tap the set."], no_screenshots: "Test fixture." } });
+    expect((await t.state()).inbox.filter((e) => e.kind === "check")).toHaveLength(1);
+    await t.harness.behavior.runCli(["restart", "APP-1", "--owner"], { projectId: PROJECT });
+    expect((await t.state()).inbox.filter((e) => e.kind === "check")).toHaveLength(1);
+    expect(t.spawned.at(-1)!.title).toBe("Issue owner");
+    expect((await t.item("APP-1")).ownerThreadId).toBe(t.spawned.at(-1)!.id);
+    expect(t.sent.at(-1)!.text).toContain("previous issue owner, whose thread stopped working");
+  });
+
+  it("sends a ticket back to an earlier stage in a fresh thread with the owner's handoff", async () => {
+    await t.enqueue("APP-1", "Checkout", "planned");
+    await t.tool("factory_stage_done", "th_1", { outcome: "complete", change_note: NOTE, summary: "Plan reviewed." });
+    await t.tool("factory_stage_done", "th_2", { outcome: "complete", change_note: NOTE, summary: "Built." });
+    await t.tool("factory_stage_done", "th_3", { outcome: "complete", change_note: NOTE, summary: "Reviewed.", founder_check: { before: "Two taps.", why: "One is enough.", now: "One tap.", account: "1006@t.qa / pw", steps: ["Tap the set."], no_screenshots: "Test fixture." } });
+    expect((await t.item("APP-1")).status).toBe("needs-founder");
+    // As APP-1045 on 28 Nov: their notes need the build again; the build thread was archived.
+    await t.harness.behavior.runCli(["restart", "APP-1", "--stage", "build", "--handoff", "The founder says the reply skipped Sunday."], { projectId: PROJECT });
+    const item = await t.item("APP-1");
+    expect(item).toMatchObject({ status: "running", stageIndex: 1 });
+    expect(t.spawned.at(-1)).toMatchObject({ title: "Execution", id: "th_4" });
+    expect(t.spawned.at(-1)!.prompt).toContain("The founder says the reply skipped Sunday.");
+    const refused = await t.harness.behavior.runCli(["restart", "APP-1", "--stage", "ship"], { projectId: PROJECT });
+    expect(refused.stderr).toMatch(/only goes back/);
+  });
+
+  it("runs blinded assessment for a builder: isolated packets, no keys, verdicts copied back", async () => {
+    await t.enqueue("APP-1", "Checkout", "reviewed");
+    const packets = mkdtempSync(join(tmpdir(), "packets-"));
+    writeFileSync(join(packets, "README.md"), "# Assessor brief");
+    writeFileSync(join(packets, "p-001.md"), "packet one");
+    writeFileSync(join(packets, "p-002.md"), "packet two");
+    writeFileSync(join(packets, "..keys.json"), "{}");
+    mkdirSync(join(packets, "verdicts"));
+    writeFileSync(join(packets, "verdicts", "p-002.json"), '{"packet_id":"p-002"}');
+    // As APP-1081 on 29 Nov: the builder asks the factory instead of starting a judge itself.
+    const asked = await t.tool("factory_assess", "th_1", { packets_dir: packets });
+    expect(String(asked)).toMatch(/1 packet\(s\): p-001/);
+    const assessor = t.spawned.at(-1)!;
+    expect(assessor).toMatchObject({ title: "Assessor" });
+    expect((assessor as unknown as { pluginMetadata: { binding: { kind: string } } }).pluginMetadata.binding.kind).toBe("assessor");
+    const workDir = /working folder is (\S+)\./.exec(assessor.prompt)![1]!;
+    expect(readdirSync(workDir).sort()).toEqual(["README.md", "p-001.md", "verdicts"]);
+    await t.emit("thread.idle", assessor.id, {
+      thread: { ...makeThreadResponse({ id: assessor.id, projectId: PROJECT }), activeBackgroundCommandCount: 1 },
+    });
+    expect(t.archived).toEqual([]);
+    expect(existsSync(join(packets, "verdicts", "p-001.json"))).toBe(false);
+    // The assessor writes its verdict; when its turn ends, the factory copies it back and tells the builder.
+    writeFileSync(join(workDir, "verdicts", "p-001.json"), '{"packet_id":"p-001"}');
+    await t.emit("thread.idle", assessor.id);
+    expect(existsSync(join(packets, "verdicts", "p-001.json"))).toBe(true);
+    expect(readFileSync(join(packets, "verdicts", "p-002.json"), "utf8")).toBe('{"packet_id":"p-002"}');
+    expect(t.sent.at(-1)).toMatchObject({ threadId: "th_1" });
+    expect(t.sent.at(-1)!.text).toContain("1 verdict(s) copied");
+    expect(t.archived).toEqual([assessor.id]);
+    await t.emit("thread.idle", assessor.id);
+    expect(t.archived).toEqual([assessor.id]);
+    // Nothing left to judge: asking again says so.
+    expect(String(await t.tool("factory_assess", "th_1", { packets_dir: packets }))).toMatch(/already has a verdict/);
+  });
+
+  it("runs a stage's long command in a factory terminal and wakes the stage when it exits", async () => {
+    await t.enqueue("APP-1", "Checkout", "reviewed");
+    // As APP-1084 on 28 Nov: a weekly replay started in the background died with the turn.
+    const said = await t.tool("factory_background", "th_1", { command: "scripts/qa-run-with-dev-env.sh --expected-calls 40 replay", expected_minutes: 25 });
+    expect(String(said)).toMatch(/keeps going after your turn ends/);
+    expect(t.terminals).toEqual([{ id: "term_1", command: "scripts/qa-run-with-dev-env.sh --expected-calls 40 replay", threadId: "th_1" }]);
+    expect((await t.item("APP-1")).waitingNote).toContain("about 25 min");
+    // While it runs, nothing is stale and nothing is sent.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(t.sent.some((m) => m.text.includes("background command finished"))).toBe(false);
+    t.terminalState.set("term_1", { status: "exited", exitCode: 1, text: "case 6 of 14 failed\n\u001b[31mFAIL\u001b[0m\n" });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const woke = t.sent.find((m) => m.threadId === "th_1" && m.text.includes("Your background command finished"));
+    expect(woke?.text).toContain("exit code 1");
+    expect(woke?.text).toContain("case 6 of 14 failed");
+    expect(woke?.text).not.toContain("\u001b");
+    expect((await t.item("APP-1")).background).toBeNull();
+  });
+
+  it("resumes a stage and a standing agent whose turns the restart interrupted, instead of failing them", async () => {
+    process.env.SOLO_FACTOR_RESUME_DELAY_MS = "0";
+    try {
+      await t.enqueue("APP-1", "Checkout", "reviewed");
+      await t.emit("thread.active", "th_1");
+      const architect = await t.rpc<{ threadId: string }>("startAgent", { projectId: PROJECT, agentId: "architect" });
+      const before = t.sent.length;
+      await t.emit("thread.failed", "th_1", { error: "Thread interrupted because the host daemon disconnected" });
+      await t.emit("thread.failed", architect.threadId, { error: "Thread interrupted because the host daemon disconnected" });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect((await t.item("APP-1")).status).toBe("running");
+      expect((await t.state()).inbox).toEqual([]);
+      const resumed = t.sent.slice(before).filter((m) => m.text.includes("The Mac restarted and cut off your last turn"));
+      expect(resumed.map((m) => m.threadId).sort()).toEqual(["th_1", architect.threadId].sort());
+      expect(resumed[0]!.text).toContain("restart any background job");
+      // A run of interruptions (their internet down) sends one note, not one per attempt.
+      for (let n = 0; n < 5; n += 1) await t.emit("thread.failed", "th_1", { error: "Thread interrupted because the host daemon disconnected" });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(t.sent.slice(before).filter((m) => m.threadId === "th_1" && m.text.includes("The Mac restarted"))).toHaveLength(1);
+      // A real failure still fails.
+      await t.emit("thread.failed", "th_1", { error: "provider crashed" });
+      expect((await t.item("APP-1")).status).toBe("failed");
+    } finally {
+      delete process.env.SOLO_FACTOR_RESUME_DELAY_MS;
+    }
+  });
+
+  it("reminds a stage whose turn the restart cut off to carry on", async () => {
+    await t.enqueue("APP-1", "Checkout", "reviewed");
+    await t.emit("thread.active", "th_1");
+    expect((await t.item("APP-1")).working).toBe(true);
+    // The Mac reboots: the agent's turn is gone, bb has it idle, and no idle event ever came.
+    process.env.SOLO_FACTOR_RESUME_DELAY_MS = "0";
+    try {
+      const before = t.sent.length;
+      const reloaded = await t.harness.lifecycle.reload(plugin);
+      t.harness = reloaded.harness;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(t.sent.slice(before)).toEqual([expect.objectContaining({ threadId: "th_1", text: expect.stringContaining("Otherwise continue the work") })]);
+      const state = (await reloaded.harness.behavior.callRpc("state", { projectId: PROJECT })) as FactoryState;
+      expect(state.items[0]).toMatchObject({ key: "APP-1", status: "running", working: false });
+    } finally {
+      delete process.env.SOLO_FACTOR_RESUME_DELAY_MS;
+    }
+  });
+});
+
 describe("the project's Run command", () => {
   it("reads the plain form and Conductor's table form, preferring the table marked default", () => {
     expect(parseRunCommand('[scripts]\nsetup = "./setup.sh"\nrun = "npm run dev"\n')).toBe("npm run dev");
@@ -1733,9 +2890,179 @@ describe("the project's Run command", () => {
     expect(parseRunCommand('[scripts.run.web]\ncommand = "npm run web"\n[scripts.run.ios]\ncommand = "npm run ios"\n')).toBe("npm run web");
   });
 
+  it("reads main's pre-run step and builds the prefix that runs it in the workspace first", () => {
+    expect(parsePreRun('[scripts]\nsetup = "./s.sh"\npre_run = "./scripts/run-prepare.sh"\n\n[scripts.run.run]\ncommand = "npm run dev"\n')).toBe("./scripts/run-prepare.sh");
+    expect(parsePreRun('[scripts.run.run]\ncommand = "npm run dev"\n')).toBeNull();
+    expect(preRunPrefix("/Users/g/app", "./scripts/run-prepare.sh")).toBe(`'/Users/g/app/scripts/run-prepare.sh' "$PWD" && export RUN_PRE_RUN_DONE=1 && `);
+  });
+
   it("finds nothing in a file with no run command, even when a prompt's text looks like one", () => {
     expect(parseRunCommand('[scripts]\nsetup = "./setup.sh"\n\n[prompts]\ncode_review = """Use the skill.\nrun = "not this"\n"""\n')).toBeNull();
   });
+});
+
+describe("tickets", () => {
+  /** A vault with a Tickets folder, committed by a stand-in for scripts/vault-sync.sh. */
+  function vault() {
+    const root = mkdtempSync(join(tmpdir(), "vault-"));
+    execFileSync("git", ["init", "-q", "-b", "main", root]);
+    execFileSync("git", ["-C", root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "start"]);
+    mkdirSync(join(root, "Tickets"));
+    const sync = join(root, "..", `${root.split("/").at(-1)}-sync.sh`);
+    writeFileSync(sync, '#!/bin/sh\nmsg="$2"; shift 3\ngit add -- "$@" && git -c user.email=t@t -c user.name=t commit -q -m "$msg" -- "$@"\n', { mode: 0o755 });
+    return { root, tickets: join(root, "Tickets"), sync };
+  }
+  const log = (root: string) => execFileSync("git", ["-C", root, "log", "--format=%s", "-n", "5"], { encoding: "utf8" }).trim().split("\n");
+  const toolNames = async (binding: Record<string, string>) =>
+    ((await t.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ pluginMetadata: { binding }, project: { id: PROJECT, kind: "standard", name: "Acme", gitRemoteUrl: null } } as never)))?.tools ?? []).map((tool: { name: string }) => tool.name);
+
+  it("offers the ticket tools only once the project keeps its tickets here", async () => {
+    const v = vault();
+    const architect = { kind: "agent", agentId: "architect", projectId: PROJECT };
+    expect(await toolNames(architect)).not.toContain("factory_ticket_new");
+    const cli = await t.harness.behavior.runCli(["tickets-config", "--path", v.tickets, "--sync-command", v.sync, "--prefix", "APP"], { projectId: PROJECT });
+    expect(cli.exitCode).toBe(0);
+    expect(await toolNames(architect)).toEqual(expect.arrayContaining(["factory_ticket_new", "factory_ticket_read", "factory_ticket_update", "factory_ticket_comment"]));
+    expect(await toolNames({ kind: "stage", itemId: "itm_1", stage: "build" })).toContain("factory_ticket_update");
+  });
+
+  it("lets the Architect file, a stage change and note, and the CLI order tickets, signing each change and committing it to the vault", async () => {
+    const v = vault();
+    await t.harness.behavior.runCli(["tickets-config", "--path", v.tickets, "--sync-command", v.sync, "--prefix", "APP"], { projectId: PROJECT });
+    await t.harness.behavior.runCli(["prompt", "architect", "Morning."], { projectId: PROJECT });
+    const architect = t.spawned.at(-1)!.id;
+    expect(await t.tool("factory_ticket_new", architect, { type: "bug", title: "Checkout approves for the user", priority: "high", product_impact: "Today: words approve.", project: "Coaching intelligence" })).toBe("Filed APP-1: Checkout approves for the user");
+    expect(await t.tool("factory_ticket_new", architect, { type: "feature", title: "Second", priority: "high", blocked_by: ["APP-1"] })).toContain("APP-2");
+    expect(await t.tool("factory_ticket_new", architect, { type: "chore", title: "Bad blocker", priority: "low", blocked_by: ["APP-99"] })).toContain("No ticket APP-99");
+
+    await t.enqueue("APP-1", "Checkout");
+    const stage = t.spawned.at(-1)!.id;
+    await t.tool("factory_ticket_comment", stage, { key: "APP-1", text: "Plan written." });
+    expect(await t.tool("factory_ticket_update", stage, { key: "APP-2", unblock_from: ["APP-1"], priority: "urgent" })).toContain("APP-2  filed · urgent · feature");
+
+    const read = await t.tool("factory_ticket_read", architect, { key: "app-1" });
+    expect(read).toContain("## Product impact\n\nToday: words approve.");
+    expect(read).toContain("Architect: Filed (bug, high).");
+    expect(read).toContain("Plan: Plan written.");
+    expect(await t.tool("factory_ticket_read", architect, {})).toContain("APP-2  filed · urgent · feature  Second");
+    expect((await t.tool("factory_ticket_read", architect, { key: "APP-2" }))).toContain("Plan (APP-1): no longer blocked by APP-1.");
+
+    const made = await t.harness.behavior.runCli(["ticket", "new", "--type", "bug", "--title", "Third", "--priority", "high"], { projectId: PROJECT });
+    expect(made.stdout).toBe("APP-3");
+    await t.harness.behavior.runCli(["ticket", "rank", "APP-3", "--before", "APP-1"], { projectId: PROJECT });
+    const list = await t.harness.behavior.runCli(["ticket", "list", "--json"], { projectId: PROJECT });
+    expect(JSON.parse(list.stdout!).tickets.map((ticket: { key: string }) => ticket.key)).toEqual(["APP-2", "APP-3", "APP-1"]);
+    const set = await t.harness.behavior.runCli(["ticket", "set", "APP-3", "--status", "done", "--pr", "#2240", "--as", "Founder"], { projectId: PROJECT });
+    expect(set.stdout).toContain("done · high");
+    expect((await t.harness.behavior.runCli(["ticket", "list"], { projectId: PROJECT })).stdout).not.toContain("APP-3");
+    expect((await t.harness.behavior.runCli(["ticket", "set", "APP-3", "--status", "doing"], { projectId: PROJECT })).stderr).toContain("status must be one of");
+
+    // The commit is batched and runs a shell; poll rather than sleep a fixed time (a loaded machine took over 300 ms).
+    const clean = () => log(v.root).join("\n").includes("Tickets: ") && execFileSync("git", ["-C", v.root, "status", "--porcelain"], { encoding: "utf8", env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } }) === "";
+    for (let waited = 0; waited < 10_000 && !clean(); waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(clean()).toBe(true);
+  });
+
+  it("serves the Backlog page: rows without bodies, live state from the lanes, the founder's edits and drags", async () => {
+    expect(await t.rpc("tickets", { projectId: PROJECT })).toMatchObject({ enabled: false, tickets: [] });
+    const v = vault();
+    await t.harness.behavior.runCli(["tickets-config", "--path", v.tickets, "--prefix", "APP"], { projectId: PROJECT });
+    for (const [title, priority] of [["One", "high"], ["Two", "high"], ["Three", "normal"]] as const) {
+      await t.harness.behavior.runCli(["ticket", "new", "--type", "bug", "--title", title, "--priority", priority], { projectId: PROJECT });
+    }
+    await t.enqueue("APP-1", "Checkout");
+    await t.enqueue("APP-2", "Checkout");
+    type Rows = { tickets: { key: string; status: string; priority: string; body?: string }[]; live: Record<string, { state: string; label: string }> };
+    const rows = await t.rpc<Rows>("tickets", { projectId: PROJECT });
+    expect(rows.tickets.map((ticket) => ticket.key)).toEqual(["APP-1", "APP-2", "APP-3"]);
+    expect(rows.tickets[0]).not.toHaveProperty("body");
+    expect(rows.live["APP-1"]).toMatchObject({ state: "in-progress", label: "Plan" });
+    expect(rows.live["APP-2"]).toMatchObject({ state: "queued", label: "Next up in Checkout" });
+    expect(rows.live["APP-3"]).toBeUndefined();
+
+    await t.harness.behavior.runCli(["ticket", "new", "--type", "chore", "--title", "Old", "--priority", "low", "--status", "done"], { projectId: PROJECT });
+    expect((await t.rpc<Rows & { closedCounts: Record<string, number> }>("tickets", { projectId: PROJECT })).closedCounts).toEqual({ done: 1, canceled: 0 });
+    expect((await t.rpc<Rows>("tickets", { projectId: PROJECT })).tickets.map((ticket) => ticket.key)).not.toContain("APP-4");
+    expect((await t.rpc<Rows>("tickets", { projectId: PROJECT, closed: true })).tickets.map((ticket) => ticket.key)).toContain("APP-4");
+    await t.rpc("ticketUpdate", { projectId: PROJECT, key: "APP-3", title: "Three, renamed" });
+    // Dropped before APP-1, APP-3 joins its group (normal → high) and goes first.
+    await t.rpc("ticketMove", { projectId: PROJECT, key: "APP-3", before: "APP-1" });
+    await t.rpc("ticketMove", { projectId: PROJECT, key: "APP-2", move: "up" });
+    const after = await t.rpc<Rows>("tickets", { projectId: PROJECT });
+    expect(after.tickets.map((ticket) => `${ticket.key}:${ticket.priority}`)).toEqual(["APP-3:high", "APP-2:high", "APP-1:high"]);
+    const detail = await t.rpc<{ ticket: { title: string; activity: string[] }; plan: string | null; live: unknown }>("ticket", { projectId: PROJECT, key: "APP-3" });
+    expect(detail.ticket.title).toBe("Three, renamed");
+    expect(detail.ticket.activity.slice(-2).map((entry) => entry.replace(/^\S+ /, ""))).toEqual(['Founder: title "Three, renamed".', "Founder: priority normal → high."]);
+    expect(detail.plan).toBeNull();
+    writeFileSync(join(v.tickets, "APP-3 - Three", "plan.md"), "# Plan\n\nBranch: `x`\n");
+    expect((await t.rpc<{ plan: string }>("ticket", { projectId: PROJECT, key: "APP-3" })).plan).toContain("# Plan");
+  });
+
+  it("files backlog tickets in a configured category through the tool and the CLI, and the board's drops set category and priority", async () => {
+    const v = vault();
+    await t.harness.behavior.runCli(["tickets-config", "--path", v.tickets, "--prefix", "APP"], { projectId: PROJECT });
+    await t.harness.behavior.runCli(["prompt", "architect", "Morning."], { projectId: PROJECT });
+    const architect = t.spawned.at(-1)!.id;
+    expect(await t.tool("factory_ticket_new", architect, { type: "bug", title: "No category", priority: "low", status: "backlog" })).toContain("needs a category: ideas (Ideas), product (Product backlog), bugs (Bugs & tech debt)");
+    expect(await t.tool("factory_ticket_new", architect, { type: "bug", title: "Debt", priority: "low", status: "backlog", category: "bugs" })).toContain("APP-1");
+    expect((await t.harness.behavior.runCli(["ticket", "new", "--type", "feature", "--title", "Idea", "--priority", "low", "--status", "backlog", "--category", "ideas"], { projectId: PROJECT })).stdout).toBe("APP-2");
+    expect((await t.harness.behavior.runCli(["ticket", "set", "APP-2", "--category", "nowhere"], { projectId: PROJECT })).stderr).toContain("category must be one of");
+    // The categories come from the Factory config: a renamed or added one applies at once.
+    const { config } = await t.state();
+    await t.rpc("saveConfig", { projectId: PROJECT, config: { ...config, backlogCategories: [...config.backlogCategories, { id: "research", label: "Research" }] } });
+    await t.tool("factory_ticket_update", architect, { key: "APP-2", category: "research" });
+    // Dropped on the High row's Ideas cell, APP-1 takes that category and priority.
+    await t.rpc("ticketMove", { projectId: PROJECT, key: "APP-1", into: { priority: "high", shelf: "ideas" } });
+    // Dropped onto APP-1's card, APP-2 takes its category and priority, and goes before it.
+    await t.rpc("ticketMove", { projectId: PROJECT, key: "APP-2", before: "APP-1" });
+    type Rows = { tickets: { key: string; status: string; priority: string; shelf: string | null }[]; categories: { id: string }[] };
+    const data = await t.rpc<Rows>("tickets", { projectId: PROJECT });
+    expect(data.tickets.map((row) => `${row.key}:${row.status}:${row.priority}:${row.shelf}`)).toEqual(["APP-2:backlog:high:ideas", "APP-1:backlog:high:ideas"]);
+    expect(data.categories.map((category) => category.id)).toEqual(["ideas", "product", "bugs", "research"]);
+  });
+
+  it("saves the founder's body edit from the panel, keeping activity added meanwhile, and refuses it when the body changed since they opened it", async () => {
+    const v = vault();
+    await t.harness.behavior.runCli(["tickets-config", "--path", v.tickets, "--prefix", "APP"], { projectId: PROJECT });
+    await t.harness.behavior.runCli(["ticket", "new", "--type", "bug", "--title", "Text", "--priority", "high", "--body", "## Product impact\n\nFirst."], { projectId: PROJECT });
+    type Detail = { ticket: { body: string; activity: string[] } };
+    const opened = (await t.rpc<Detail>("ticket", { projectId: PROJECT, key: "APP-1" })).ticket.body;
+    // An agent comments while they edits: their save still goes through and the comment stays.
+    await t.harness.behavior.runCli(["ticket", "note", "APP-1", "Agent note while they edits.", "--as", "Architect"], { projectId: PROJECT });
+    await t.rpc("ticketUpdate", { projectId: PROJECT, key: "APP-1", body: "## Product impact\n\nSecond, from the panel.", expectedBody: opened });
+    const after = (await t.rpc<Detail>("ticket", { projectId: PROJECT, key: "APP-1" })).ticket;
+    expect(after.body).toBe("## Product impact\n\nSecond, from the panel.");
+    expect(after.activity.join("\n")).toContain("Architect: Agent note while they edits.");
+    expect(after.activity.at(-1)).toContain("Founder: body updated.");
+    // An agent rewrites the body while they edit an older copy: their save is refused and nothing is lost.
+    await t.harness.behavior.runCli(["ticket", "set", "APP-1", "--body", "## Product impact\n\nAgent's rewrite.", "--as", "Architect"], { projectId: PROJECT });
+    await expect(t.rpc("ticketUpdate", { projectId: PROJECT, key: "APP-1", body: "## Product impact\n\nThird.", expectedBody: after.body })).rejects.toThrow(/changed since you opened it/);
+    expect((await t.rpc<Detail>("ticket", { projectId: PROJECT, key: "APP-1" })).ticket.body).toBe("## Product impact\n\nAgent's rewrite.");
+  });
+
+  it("replaces a ticket's body through the tool and the CLI, and notes from a file, keeping Activity intact", async () => {
+    const v = vault();
+    await t.harness.behavior.runCli(["tickets-config", "--path", v.tickets, "--prefix", "APP"], { projectId: PROJECT });
+    await t.harness.behavior.runCli(["prompt", "architect", "Morning."], { projectId: PROJECT });
+    const architect = t.spawned.at(-1)!.id;
+    await t.tool("factory_ticket_new", architect, { type: "improvement", title: "Pilots", priority: "normal", product_impact: "First." });
+    expect(await t.tool("factory_ticket_update", architect, { key: "APP-1", body: "## Product impact\n\nSecond." })).toContain("APP-1");
+    expect(await t.tool("factory_ticket_update", architect, { key: "APP-1", body: "x\n\n## Activity\n\n- forged" })).toContain("cannot contain an ## Activity heading");
+    const file = join(v.root, "..", `${v.root.split("/").at(-1)}-body.md`);
+    writeFileSync(file, "## Product impact\n\nThird, from a file.\n");
+    await t.harness.behavior.runCli(["ticket", "set", "APP-1", "--body-file", file, "--as", "Trace review"], { projectId: PROJECT });
+    const receipt = join(v.root, "..", `${v.root.split("/").at(-1)}-receipt.md`);
+    writeFileSync(receipt, "Review complete.\n\n## Independent code review\n\n<!-- factory-review:v1 {} -->\n");
+    await t.harness.behavior.runCli(["ticket", "note", "APP-1", "--text-file", receipt, "--as", "Code review"], { projectId: PROJECT });
+    const shown = (await t.harness.behavior.runCli(["ticket", "show", "APP-1"], { projectId: PROJECT })).stdout!;
+    expect(shown).toContain("Third, from a file.");
+    expect(shown).not.toContain("Second.");
+    expect(shown).toContain("Architect: body updated.");
+    expect(shown).toContain("Trace review: body updated.");
+    expect(shown).toContain("- 2026");
+    expect(shown).toMatch(/Code review: Review complete\.\n\n  ## Independent code review\n\n  <!-- factory-review:v1 \{\} -->/);
+  });
+
 });
 
 describe("bundled skills", () => {

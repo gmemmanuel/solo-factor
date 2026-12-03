@@ -22,7 +22,7 @@ node scripts/factory/plan-doc.mjs
 **Exit 0** prints the plan: review against it and record the review in it.
 **Exit 3** prints `SMALL_BUG: <KEY>`: a small bug is not reviewed by
 default, so you are here because the founder asked; the ticket is the plan
-and the review is recorded as a comment on it. **Exit 1**: stop and report
+and the review is recorded in `review.md` in its ticket folder. **Exit 1**: stop and report
 `blocked` with its message.
 
 ## You fix what you find
@@ -146,7 +146,7 @@ wording and density, not just colours. A mismatch is a finding.
 
 The review is not finished until this record exists and the script accepts
 it. A verdict in chat is not a review. Append to the plan document (for a
-small bug, post it as a comment on the ticket):
+small bug, write it to `review.md` in the ticket's folder):
 
 ```markdown
 ## Code review - [date and time] - [agent]
@@ -173,16 +173,14 @@ with a recommendation. `None` is the signal the branch is ready.]
 ```
 
 The last line is the receipt: one line, the same full SHA as "Reviewed
-head", which is the head after your last code fix. If plans live in the
-repository, commit and push the plan on its own afterwards: a commit that
-touches only plan documents does not count as a change since review. Then
-prove it:
+head", which is the head after your last code fix. Publish the plan with
+the planning repository's `sync.sh`. Then prove it:
 
 ```sh
 node scripts/factory/review-receipt.mjs --plan "$(node scripts/factory/plan-doc.mjs)" --mode record --head <reviewed SHA>
 ```
 
-For a small bug, `--ticket <KEY>` in place of `--plan`. If the script
+For a small bug, `--plan` is the `review.md` you wrote. If the script
 refuses, fix the record; do not report the review as done.
 
 Use `complete` only when the review work is finished and nothing is

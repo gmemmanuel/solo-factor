@@ -63,3 +63,38 @@ export function parseRunCommand(text: string): string | null {
   if (plain !== null) return plain;
   return (defaultTable === null ? undefined : tables.get(defaultTable)) ?? [...tables.values()][0] ?? null;
 }
+
+/**
+ * `[scripts] pre_run = "…"`, read from the project's main checkout: a step run
+ * there before a workspace's Run command, so a step added on main reaches
+ * branches cut before it existed (for example, putting the branch's server code back on
+ * dev). The inbox's Run button once skipped it, and a ticket was tested against
+ * another branch's server code.
+ */
+export function parsePreRun(text: string): string | null {
+  let section = "";
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const header = /^\[([^\]]+)\]$/.exec(line);
+    if (header !== null) {
+      section = header[1]!.trim();
+      continue;
+    }
+    const assignment = /^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/.exec(line);
+    if (assignment === null) continue;
+    const key = section === "" ? assignment[1]! : `${section}.${assignment[1]}`;
+    if (key === "scripts.pre_run" || key === "scripts.preRun") return tomlString(assignment[2]!)?.trim() || null;
+  }
+  return null;
+}
+
+/**
+ * The shell prefix that runs main's pre-run step in the workspace and starts
+ * the Run command only if it succeeds: a step that could not put the ticket's
+ * server code on dev stops the Run (founder).
+ */
+export function preRunPrefix(mainPath: string, preRun: string): string {
+  const script = preRun.startsWith("/") ? preRun : `${mainPath}/${preRun.replace(/^\.\//, "")}`;
+  return `'${script.replace(/'/g, `'\\''`)}' "$PWD" && export RUN_PRE_RUN_DONE=1 && `;
+}

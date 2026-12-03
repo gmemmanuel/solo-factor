@@ -23,6 +23,10 @@ you can talk to them.
 A ticket's own threads are addressed `APP-123` (its issue owner) or
 `APP-123:build` (a stage).
 
+## Taking over after a provider switch
+
+If the founder asks this chat to become a standing agent, use `bb solo-factor agent adopt <address>` from the new provider's chat in the old agent's workspace. The role must already be configured for the new provider. Read the memory and old thread named in the result before acting on unfinished work.
+
 ## How
 
 - Send a message with the `factory_message` tool (`to`: an address above), or

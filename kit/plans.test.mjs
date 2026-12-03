@@ -6,7 +6,8 @@ import test from 'node:test';
 
 import { keyRegex, DEFAULTS } from './config.mjs';
 import { resolve } from './plan-doc.mjs';
-import { builderOf, checkPlan, planReviewed, surfacesOf, tierOf } from './plan-surfaces.mjs';
+import { builderOf, checkPlan, surfacesOf, tierOf } from './plan-surfaces.mjs';
+import { listTickets, planReviewed } from './tickets.mjs';
 import { evaluate, parseReceipts } from './review-receipt.mjs';
 
 function fixture(files = {}) {
@@ -20,54 +21,76 @@ function fixture(files = {}) {
   return { root, dir, done: () => rmSync(root, { recursive: true, force: true }) };
 }
 const keyPattern = keyRegex(DEFAULTS);
-const never = async () => 'no';
 
-test('a branch with a ticket key resolves to that ticket\'s plan', async () => {
-  const { dir, done } = fixture({ 'APP-12 - Coupons.md': '# x', 'APP-120 - Other.md': '# y' });
+/** A tickets folder as the factory writes it: one folder per ticket, ticket.md and maybe plan.md. */
+function ticketsFixture(entries) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'factory-tickets-'));
+  for (const { key, type = 'bug', status = 'filed', plan, branch = null, blocked = [] } of entries) {
+    const folder = path.join(dir, `${key} - Title of ${key}`);
+    mkdirSync(folder);
+    writeFileSync(path.join(folder, 'ticket.md'), `---\nkey: ${key}\ntitle: "Title of ${key}: with a colon"\ntype: ${type}\nstatus: ${status}\npriority: high\nshelf: null\nrank: 1000\nproject: null\nblocked_by: [${blocked.join(', ')}]\nduplicate_of: null\ncreated: 2026-01-01\nclosed: null\nbranch: ${branch ?? 'null'}\npr: null\n---\n\nBody.\n\n## Activity\n\n`);
+    if (plan !== undefined) writeFileSync(path.join(folder, 'plan.md'), plan);
+  }
+  mkdirSync(path.join(dir, 'Not a ticket'));
+  return { dir, tickets: listTickets(dir), done: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test('ticket files are read as the factory writes them, and a folder without ticket.md is not a ticket', () => {
+  const { tickets, done } = ticketsFixture([{ key: 'APP-1', plan: '# p', blocked: ['APP-2'] }, { key: 'APP-2', type: 'small-bug', status: 'later', branch: 'fixes' }]);
   try {
-    const result = await resolve({ dir, branch: 'sam/app-12-coupons', keyPattern, smallBug: never });
+    assert.deepEqual(tickets.map((t) => [t.key, t.title, t.type, t.status, t.blockedBy, t.hasPlan, t.branch]), [
+      ['APP-1', 'Title of APP-1: with a colon', 'bug', 'filed', ['APP-2'], true, null],
+      ['APP-2', 'Title of APP-2: with a colon', 'small-bug', 'later', [], false, 'fixes'],
+    ]);
+    assert.equal(planReviewed('# Plan\n\n**PLAN REVIEWED**\n'), true);
+    assert.equal(planReviewed('Status: PLAN REVIEWED'), true);
+    assert.equal(planReviewed('The plan was PLAN REVIEWED yesterday'), false);
+    assert.equal(planReviewed(null), false);
+  } finally { done(); }
+});
+
+test("a branch named for a ticket resolves to plan.md in that ticket's folder", () => {
+  const { tickets, done } = ticketsFixture([{ key: 'APP-12', plan: '# x' }, { key: 'APP-120', plan: '# y' }]);
+  try {
+    const result = resolve({ tickets, branch: 'sam/app-12-coupons', keyPattern });
     assert.equal(result.code, 0);
-    assert.equal(path.basename(result.lines[0]), 'APP-12 - Coupons.md');
+    assert.match(result.lines[0], /APP-12 - Title of APP-12\/plan\.md$/);
   } finally { done(); }
 });
 
-test('a branch without a key resolves through the plan\'s exact Branch line', async () => {
-  const { dir, done } = fixture({ 'Tidy the cart.md': 'Title\n\nBranch: `tidy-cart`\n', 'Other.md': 'Branch: `tidy-cart-2`\n' });
+test("a branch without a key resolves through the ticket that names it", () => {
+  const { tickets, done } = ticketsFixture([{ key: 'APP-5', plan: '# x', branch: 'tidy-cart' }, { key: 'APP-6', plan: '# y', branch: 'tidy-cart-2' }]);
   try {
-    const result = await resolve({ dir, branch: 'tidy-cart', keyPattern, smallBug: never });
-    assert.equal(path.basename(result.lines[0]), 'Tidy the cart.md');
+    assert.match(resolve({ tickets, branch: 'tidy-cart', keyPattern }).lines[0], /APP-5 - /);
   } finally { done(); }
 });
 
-test('no plan plus a verified small bug is exit 3; no plan alone is never small-bug evidence', async () => {
-  const { dir, done } = fixture();
+test('no plan plus a small-bug ticket is exit 3; no plan alone, or no ticket, is never small-bug evidence', () => {
+  const { tickets, done } = ticketsFixture([{ key: 'APP-7', type: 'small-bug' }, { key: 'APP-8', type: 'bug' }]);
   try {
-    assert.deepEqual(await resolve({ dir, branch: 'app-7-typo', keyPattern, smallBug: async () => 'yes' }), { code: 3, lines: ['SMALL_BUG: APP-7'] });
-    const notSmall = await resolve({ dir, branch: 'app-7-typo', keyPattern, smallBug: never });
+    assert.deepEqual(resolve({ tickets, branch: 'app-7-typo', keyPattern }), { code: 3, lines: ['SMALL_BUG: APP-7'] });
+    const notSmall = resolve({ tickets, branch: 'app-8-thing', keyPattern });
     assert.equal(notSmall.code, 1);
     assert.match(notSmall.error, /not a small bug/);
-    const unknown = await resolve({ dir, branch: 'app-7-typo', keyPattern, smallBug: async () => 'unknown' });
-    assert.equal(unknown.code, 1);
-    assert.match(unknown.error, /unverified, not absent/);
-    assert.match((await resolve({ dir, branch: 'spike', keyPattern, smallBug: async () => 'yes' })).error, /not small-bug evidence/);
+    assert.match(resolve({ tickets, branch: 'app-99-ghost', keyPattern }).error, /no such ticket/);
+    assert.match(resolve({ tickets, branch: 'spike', keyPattern }).error, /not small-bug evidence/);
   } finally { done(); }
 });
 
-test('a keyless branch of small bugs resolves only when every commit names a verified small bug', async () => {
-  const { dir, done } = fixture({ 'APP-9 - Planned.md': '# x' });
+test('a keyless branch of small bugs resolves only when every commit names a small-bug ticket without a plan', () => {
+  const { tickets, done } = ticketsFixture([{ key: 'APP-3', type: 'small-bug' }, { key: 'APP-4', type: 'small-bug' }, { key: 'APP-9', type: 'small-bug', plan: '# x' }, { key: 'APP-10', type: 'feature' }]);
   try {
-    const yes = async () => 'yes';
-    assert.deepEqual((await resolve({ dir, branch: 'fixes', keyPattern, commitSubjects: ['APP-3 fix typo', 'Fix padding (APP-4)'], smallBug: yes })).lines, ['SMALL_BUG: APP-3', 'SMALL_BUG: APP-4']);
-    assert.match((await resolve({ dir, branch: 'fixes', keyPattern, commitSubjects: ['APP-3 fix typo', 'tidy'], smallBug: yes })).error, /commits without ticket keys/);
-    assert.match((await resolve({ dir, branch: 'fixes', keyPattern, commitSubjects: ['APP-9 thing'], smallBug: yes })).error, /has a plan/);
-    assert.match((await resolve({ dir, branch: 'fixes', keyPattern, commitSubjects: ['APP-3 x'], smallBug: async (key) => (key === 'APP-3' ? 'no' : 'yes') })).error, /not a small bug/);
+    assert.deepEqual(resolve({ tickets, branch: 'fixes', keyPattern, commitSubjects: ['APP-3 fix typo', 'Fix padding (APP-4)'] }).lines, ['SMALL_BUG: APP-3', 'SMALL_BUG: APP-4']);
+    assert.match(resolve({ tickets, branch: 'fixes', keyPattern, commitSubjects: ['APP-3 fix typo', 'tidy'] }).error, /commits without ticket keys/);
+    assert.match(resolve({ tickets, branch: 'fixes', keyPattern, commitSubjects: ['APP-9 thing'] }).error, /has a plan/);
+    assert.match(resolve({ tickets, branch: 'fixes', keyPattern, commitSubjects: ['APP-10 x'] }).error, /not a small bug/);
   } finally { done(); }
 });
 
-test('two plans for one ticket or one branch is an error, not a guess', async () => {
-  const { dir, done } = fixture({ 'APP-1 - A.md': '', 'APP-1 - B.md': '' });
+test('two tickets naming one branch is an error, not a guess', () => {
+  const { tickets, done } = ticketsFixture([{ key: 'APP-1', branch: 'shared' }, { key: 'APP-2', branch: 'shared' }]);
   try {
-    assert.match((await resolve({ dir, branch: 'app-1', keyPattern, smallBug: never })).error, /Several plans/);
+    assert.match(resolve({ tickets, branch: 'shared', keyPattern }).error, /Several tickets name branch/);
   } finally { done(); }
 });
 
@@ -96,8 +119,6 @@ test('surfaces are the listed files only, and the tier and builder are read from
     assert.equal(builderOf(PLAN), 'fullstack');
     assert.equal(builderOf('**Builder:** UI - screens'), 'ui');
     assert.equal(tierOf('**Implementer tier:** [Tier 1 | Tier 2 | Tier 3] - template'), null);
-    assert.equal(planReviewed(PLAN), false);
-    assert.equal(planReviewed(`${PLAN}\n## Plan review - 2026-01-01 - reviewer\n`), true);
   } finally { done(); }
 });
 

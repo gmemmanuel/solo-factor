@@ -14,18 +14,22 @@ A section that says "none" is better than a section left as a template.
 - **Who uses it, and what we call them:** <"customers", "athletes", "operators"; agents use this word when they write to you>
 - **Stage of life:** <prototype | private beta with real users | production>. <What must never break: real user data, in-flight sessions, …>
 
-## Tracker
+## The three repositories
 
-- **Where tickets live:** <Linear | none: the factory's own record and the plans are the tickets>
-- **Key format:** <APP-123> · **Link:** <https://linear.app/your-team/issue/{key}> (also set under the Factory settings page)
-- **How an agent reads, files and updates a ticket:** `node scripts/factory/linear.mjs …` (the `factory-tracker` skill). The API key comes from <`LINEAR_API_KEY` | the command in `tracker.keyCommand`>.
-- **Labels the pipeline moves:** Plan written → Plan reviewed; Small bug; Later. **Started state:** <In Progress>
+| Repository | Where | Holds |
+|---|---|---|
+| The factory | <path to your clone of Solo Factor> | The plugin, skills and scripts |
+| The product | this repository | Code, this file, `factory.config.json`, `scripts/factory/` |
+| Planning | <path, e.g. `../<product>-planning`> | Tickets, plans, decisions, product documents |
 
-## Plans
+## Tickets and plans
 
-- **Where plan documents live:** `docs/plans/` <or another path, or another repository>. `node scripts/factory/plan-doc.mjs` finds a branch's plan; nobody searches by hand.
-- **Naming:** `<KEY> - short title.md`. One outcome, one plan, one branch, one pull request.
-- **Decision log:** <path, or "none yet"> · **Learnings:** `LEARNINGS.md`
+- **Tickets** are the factory's own: one folder per ticket in the planning repository, `Tickets/<KEY> - <title>/ticket.md`. Read and change them with the `factory_ticket_*` tools or `bb solo-factor ticket …` (the `factory-tracker` skill); never edit the frontmatter by hand.
+- **Key prefix:** <APP>
+- **A ticket's plan** is `plan.md` in its folder. `node scripts/factory/plan-doc.mjs` finds a branch's plan; nobody searches by hand.
+- **Publishing a planning file:** `<planning repo>/sync.sh -m "<message>" -- <paths>`. The planning repository has one branch, `main`.
+- **Decision log:** `<planning repo>/Decisions.md` · **Learnings:** `LEARNINGS.md` in this repository
+- **Backlog categories:** <Ideas, Product backlog, Bugs & tech debt>
 - **Standing references agents must read before planning in a domain:** <list, or "none">
 
 ## Branches, CI and merging
@@ -46,13 +50,12 @@ A section that says "none" is better than a section left as a template.
 
 | Script | Answers |
 |---|---|
-| `plan-doc.mjs` | Which plan belongs to this branch (exit 0), or that it is a small bug (exit 3) |
+| `plan-doc.mjs` | Which ticket's plan belongs to this branch (exit 0), or that it is a small bug (exit 3) |
 | `plan-surfaces.mjs` | Whether a plan declares the files it will touch |
 | `review-receipt.mjs` | Whether a review is recorded for the exact commit being shipped |
 | `ship-turn.mjs` | Whose turn it is to land on the base branch; merges on green CI |
 | `turn.mjs` | Whose turn it is to use a shared dev resource |
 | `sequence.mjs` | Which tickets can run side by side; publishes the swimlanes |
-| `linear.mjs` | Tickets: read, file, label, comment, close |
 
 ## Verification
 

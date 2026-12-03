@@ -1,6 +1,6 @@
 # [Ticket title] - [KEY]
 
-Branch: `[exact branch name]`
+Branch: `[the branch this will be built on, named for the ticket: app-12-short-title]`
 
 Base: `[base-branch commit the diagnosis or design was taken against]`
 

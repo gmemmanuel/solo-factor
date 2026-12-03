@@ -48,7 +48,7 @@ findings; set yourself up.
    than a few lines, write it as a skill in the project and name it in the
    table.
 
-Every check is **read-only**. You never write to the tracker, the database
+Every check is **read-only**. You never file tickets, and never write to the database
 or the product.
 
 ## What matters most

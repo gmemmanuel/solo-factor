@@ -124,10 +124,11 @@ Then report:
   summary gives the product explanation in two or three sentences, the count
   of corrections, and ends with `Implementer tier: Tier N` and the builder.
   First record both on the ticket, so the build starts on the right model:
-  `bb solo-factor tier <KEY> --tier N --builder ui|fullstack`. With a tracker,
-  replace "Plan written" with "Plan reviewed" and read the ticket back
-  (`factory-tracker` skill); the scheduler treats that label as the proof
-  of review.
+  `bb solo-factor tier <KEY> --tier N --builder ui|fullstack`. Then mark the
+  plan itself: a line that reads exactly `**PLAN REVIEWED**` under its title.
+  The factory and the scheduler read that line as the proof of review, so a
+  ticket queued later starts at build. Publish the plan with the planning
+  repository's `sync.sh`.
 - **A founder decision:** `factory_ask_founder`, in the shape above, then
   end your turn. When the answer arrives, fold it into the plan and report
   complete.

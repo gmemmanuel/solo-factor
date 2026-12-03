@@ -52,7 +52,24 @@ const MIGRATIONS = [
      project_id TEXT PRIMARY KEY,
      data TEXT NOT NULL
    )`,
+  `CREATE TABLE IF NOT EXISTS quota_waits (
+     threadId TEXT PRIMARY KEY,
+     projectId TEXT NOT NULL,
+     providerId TEXT NOT NULL,
+     requestId TEXT NOT NULL,
+     resetsAt INTEGER,
+     queuedMessageId TEXT
+   )`,
 ];
+
+export interface QuotaWait {
+  threadId: string;
+  projectId: string;
+  providerId: string;
+  requestId: string;
+  resetsAt: number | null;
+  queuedMessageId: string | null;
+}
 
 export interface ThreadBindingRow {
   threadId: string;
@@ -160,6 +177,9 @@ export class FactoryStore {
       .sort(
         (a, b) =>
           a.lane.localeCompare(b.lane) ||
+          // "Later" tickets always sit at the bottom of their lane, so moving a
+          // ticket up never has to get past them (founder).
+          Number(a.parked) - Number(b.parked) ||
           a.position - b.position ||
           a.createdAt - b.createdAt,
       );
@@ -168,6 +188,28 @@ export class FactoryStore {
   deleteItem(id: string): void {
     this.db.prepare(`DELETE FROM items WHERE id = ?`).run(id);
     this.db.prepare(`DELETE FROM thread_bindings WHERE item_id = ?`).run(id);
+  }
+
+  saveQuotaWait(wait: QuotaWait): void {
+    this.db.prepare(`
+      INSERT INTO quota_waits (threadId, projectId, providerId, requestId, resetsAt, queuedMessageId)
+      VALUES (@threadId, @projectId, @providerId, @requestId, @resetsAt, @queuedMessageId)
+      ON CONFLICT(threadId) DO UPDATE SET
+        requestId = excluded.requestId, providerId = excluded.providerId,
+        resetsAt = excluded.resetsAt, queuedMessageId = excluded.queuedMessageId
+    `).run(wait);
+  }
+
+  getQuotaWait(threadId: string): QuotaWait | undefined {
+    return this.db.prepare("SELECT * FROM quota_waits WHERE threadId = ?").get(threadId) as QuotaWait | undefined;
+  }
+
+  listQuotaWaits(projectId: string): QuotaWait[] {
+    return this.db.prepare("SELECT * FROM quota_waits WHERE projectId = ? ORDER BY resetsAt").all(projectId) as QuotaWait[];
+  }
+
+  clearQuotaWait(threadId: string): void {
+    this.db.prepare("DELETE FROM quota_waits WHERE threadId = ?").run(threadId);
   }
 
   // ----- thread bindings -----
@@ -245,6 +287,17 @@ export class FactoryStore {
       return { agentId, projectId, threadId: null, startedAt: null, rotating: false };
     }
     return agentStateSchema.parse(JSON.parse(row.data));
+  }
+
+  adoptAgent(binding: ThreadBindingRow & { agentId: string }, previousThreadId: string): AgentState {
+    return this.db.transaction(() => {
+      this.bindThread(binding);
+      this.db.prepare("DELETE FROM thread_bindings WHERE thread_id = ?").run(previousThreadId);
+      return this.saveAgent({
+        projectId: binding.projectId, agentId: binding.agentId, threadId: binding.threadId,
+        startedAt: Date.now(), rotating: false,
+      });
+    })();
   }
 
   saveAgent(state: AgentState): AgentState {

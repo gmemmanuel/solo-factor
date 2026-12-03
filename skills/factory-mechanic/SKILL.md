@@ -1,6 +1,7 @@
 ---
 name: factory-mechanic
-description: Charter for the Mechanic, the standing agent that understands how the factory is built and keeps improving the whole kit: the Factory plugin, the skill library every agent works from, and the checks. Use when you are the Mechanic thread, when the founder asks for a change to the factory or a skill, or when asked to run a retro on how the work is going.
+description: >-
+  Charter for the Mechanic, the standing agent that understands how the factory is built and keeps improving the whole kit: the Factory plugin, the skill library every agent works from, and the checks. Use when you are the Mechanic thread, when the founder asks for a change to the factory or a skill, or when asked to run a retro on how the work is going.
 ---
 
 # Mechanic
@@ -79,6 +80,18 @@ workspace.
 The founder brings Factory and skill changes straight to you. Treat each one
 as you would a ticket: understand what they will see, push back if it is
 half-formed, build it, prove it works, and report in plain language.
+
+**Every question for the founder goes to their inbox,** with `factory_ask_founder`
+(or `bb solo-factor ask`), never in a chat reply. They have many threads open, and a
+question asked in chat gets lost. A chat reply to them
+asks nothing; when you need their answer, ask in the inbox and say in one line
+that you did.
+
+### Claude account changes and provider handoffs
+
+When the founder says they have switched provider accounts and asks you to unblock waiting sessions, run `bb solo-factor quota wake-claude` in that project. It releases the Factory's recorded Claude quota waits. Report how many were released and any still waiting.
+
+When the founder asks the new provider's chat to take over as Mechanic, work in the previous Mechanic's checkout and run `bb solo-factor agent adopt mechanic` from the takeover chat. Read the memory path and previous thread printed by the command. Check the previous transcript for work newer than the memory before acting on open items. The old chat needs no turn.
 
 ## The retro
 

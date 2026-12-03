@@ -60,6 +60,19 @@ export function ciState(check) {
   return check.conclusion === 'success' ? 'passed' : 'failed';
 }
 
+/**
+ * A transport failure (no HTTP response): a reset or timed-out socket, DNS, or
+ * a TLS error. An HTTP error status is not one. A blip during a long CI wait
+ * must not cost the turn.
+ */
+export function isNetworkError(error) {
+  if (!error || typeof error !== 'object') return false;
+  if (String(error.message ?? '').startsWith('GitHub ')) return false; // an HTTP status from github()
+  const codes = [error.code, error.cause?.code, error.cause?.cause?.code].filter(Boolean).join(' ');
+  const text = `${error.message ?? ''} ${error.cause?.message ?? ''} ${codes}`;
+  return error instanceof TypeError || /ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|UND_ERR|socket hang up|SSL|TLS|certificate/i.test(text);
+}
+
 /** owner/name from a GitHub remote URL, or null. */
 export function repoSlug(remoteUrl) {
   const match = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(remoteUrl ?? '');
@@ -108,6 +121,12 @@ async function land({ root, repo, dir, holder, branch, base, checkName, method, 
   };
 
   let { pr, blocker } = await check();
+  // GitHub shows a pull request's new head a few seconds after a push, so a
+  // land run straight after pushing can see the old one. Wait up to a minute.
+  for (let tries = 0; blocker?.endsWith('push before landing.') && tries < 12; tries += 1) {
+    await sleep(5_000);
+    ({ pr, blocker } = await check());
+  }
   if (blocker) {
     console.error(blocker);
     return NOT_LANDABLE;
@@ -117,7 +136,20 @@ async function land({ root, repo, dir, holder, branch, base, checkName, method, 
   let announced = '';
   for (;;) {
     renew({ dir, holder, branch, now: Date.now(), turnMinutes });
-    const runs = await github('GET', `commits/${head}/check-runs?filter=latest&per_page=100`);
+    let runs;
+    try {
+      runs = await github('GET', `commits/${head}/check-runs?filter=latest&per_page=100`);
+    } catch (error) {
+      if (!isNetworkError(error)) throw error;
+      console.log(`GitHub unreachable (${error.cause?.code ?? error.message}); still waiting for CI...`);
+      if (Date.now() >= deadline) {
+        give();
+        console.error(`${checkName} did not finish within ${ciMinutes} min. The PR is open but not merged, and the ship turn is released.`);
+        return 1;
+      }
+      await sleep(POLL_SECONDS * 1000);
+      continue;
+    }
     const ci = latestCheck(runs.check_runs, checkName);
     const state = ciState(ci);
     if (state === 'passed') {

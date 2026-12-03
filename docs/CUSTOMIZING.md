@@ -12,7 +12,8 @@ there is to decide and where each kind of change belongs.
 | Which model plays a role, or its fallback | the Factory settings page, or `bb solo-factor role` | one project |
 | Which skill a stage uses | `bb solo-factor stage <stage> --prompt …` and the "Stage skills" table in `FACTORY.md` | one project |
 | How many tickets run at once, the ticket link | the Factory settings page | one project |
-| A script's setting (base branch, CI check, lane limit, tracker, labels) | `factory.config.json` in your repository | one project |
+| A script's setting (planning repository, base branch, CI check, lane limit) | `factory.config.json` in your repository | one project |
+| Where tickets live, the key prefix, backlog categories | `bb solo-factor tickets-config`, the Factory settings page | one project |
 | What a script enforces | `scripts/factory/` in your repository; or `kit/` in your clone, then reinstall | one project; or all |
 | How planning, review, build or ship is done | the skill in `skills/` (or your project's own skill) | every project on this machine |
 | What a standing agent is for | its charter in `skills/` | every project |
@@ -38,13 +39,16 @@ The Mechanic asks these during onboarding and recommends an answer for each.
 4. **What agents may do unasked.** Deploying to a dev environment and
    seeding test accounts make agent-run QA possible. Anything touching
    production or real users' data should need you.
-5. **Tracker.** Linear is supported directly: agents read, file, label and
-   close tickets with `scripts/factory/linear.mjs`, and the scheduler reads
-   Linear's blocking relations and plan labels. Without one, the factory's
-   own record and the plan documents are the tickets. Filing always starts
-   with your approval. A ticket system inside the factory is planned.
-6. **Where plans live.** In the repository (`docs/plans/`) is simplest. A
-   separate repository keeps plan churn out of your history.
+5. **Tickets.** The factory is the ticket system: a Backlog page, a Board,
+   and one folder of plain files per ticket in your planning repository.
+   There is no connector to an outside tracker. If you use one today, move
+   the open work in and stop using it for this project. Filing by an agent
+   always starts with your approval; you can file directly from the Backlog.
+6. **The planning repository.** Tickets, plans and decisions live in their
+   own repository, on one shared branch, and each ticket's plan sits in its
+   ticket folder. This is not optional: a review recorded in a plan must
+   not change the commit it reviewed, and plan edits should not flood your
+   product's history.
 7. **Standing agents.** Start with the Architect and the Mechanic. Each one
    you add is a thread that will ask for your attention.
 8. **Concurrency.** Your attention is the limit. Start at two or three
@@ -86,7 +90,12 @@ Honest notes from generalizing this out of one project:
   wrappers so your deploy commands take their own turn.
 - **Assumes GitHub** for the merge turn (pull requests, check runs). A
   repository with a merge queue should use the queue instead.
-- **Linear or nothing** for tickets, today.
+- **No outside tracker.** Tickets are the factory's own files. There is no
+  sync to Linear, Jira or GitHub Issues.
+- **Proven on one AI-native product.** The parts that assume it are named:
+  the Observer reading traces, live checks of model behaviour, blinded
+  assessment. Nothing else requires an AI product, and none of those is
+  switched on by default.
 - **Assumes a single founder.** The inbox, the gate and the charters address
   one decision-maker. A team needs routing this does not have.
 - **Assumes git worktrees and pull requests.**

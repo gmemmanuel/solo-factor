@@ -16,6 +16,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
     "plan-review": {
       label: "Issue owner",
@@ -26,6 +27,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
     build: {
       label: "Full-stack builder, tier 1",
@@ -36,6 +38,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
     "build-tier-2": {
       label: "Full-stack builder, tier 2",
@@ -46,6 +49,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
     "build-tier-3": {
       label: "Full-stack builder, tier 3",
@@ -56,6 +60,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
     "ui-build": {
       label: "UI builder, tier 1",
@@ -66,6 +71,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
     "ui-build-tier-2": {
       label: "UI builder, tier 2",
@@ -76,6 +82,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
     "code-review": {
       label: "Code reviewer",
@@ -86,6 +93,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
     ship: {
       label: "Shipper",
@@ -96,6 +104,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
     deployer: {
       label: "Deployer",
@@ -106,6 +115,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
     observer: {
       label: "Observer",
@@ -116,6 +126,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
     "mechanic": {
       label: "Mechanic",
@@ -126,6 +137,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
     cleaner: {
       label: "Cleaner",
@@ -136,6 +148,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
     integrator: {
       label: "Integrator",
@@ -146,6 +159,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackProviderId: "",
       fallbackModel: "",
       fallbackReasoningLevel: "",
+      waitForReset: false,
     },
   },
   stages: {
@@ -219,8 +233,19 @@ export const DEFAULT_CONFIG: Config = {
   },
   defaultPipeline: "planned",
   ticketUrl: "",
+  trackerStatesCommand: "",
+  checkVerifyCommand: "",
+  ticketsPath: "",
+  vaultSyncCommand: "",
+  ticketKeyPrefix: "",
+  backlogCategories: [
+    { id: "ideas", label: "Ideas" },
+    { id: "product", label: "Product backlog" },
+    { id: "bugs", label: "Bugs & tech debt" },
+  ],
   agentOrder: [],
   maxActiveItems: 8,
+  maxRunningStages: 6,
   agents: {
     architect: {
       label: "Architect",

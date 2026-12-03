@@ -14,6 +14,8 @@
 //     one review pass is the design, a second has to be asked for.
 //   - Agents never wait on the founder silently. A question lands in the
 //     inbox, and the answer is delivered to the thread that asked.
+import { claudeResetFromDetail } from "./quota.js";
+import type { BbPluginApi, PluginTurnFailedEvent } from "@get-bb/plugin-sdk";
 import {
   fillTemplate,
   type AgentState,
@@ -28,8 +30,16 @@ import {
   WITH_OWNER,
   stageRoleId,
   MAINTENANCE_LANE,
+  prFromReport,
 } from "./model.js";
-import { newId, type FactoryStore } from "./store.js";
+import { newId, type FactoryStore, type QuotaWait } from "./store.js";
+import { assessorPrompt, collectVerdicts, findAssessmentByThread, prepareAssessment, saveAssessment, type Assessment } from "./assess.js";
+
+function resetTime(timestamp: number): string {
+  return new Date(timestamp).toLocaleString("en-US", {
+    month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short",
+  });
+}
 
 export type SpawnTarget =
   | { type: "new-worktree" }
@@ -48,8 +58,16 @@ export interface SpawnRequest {
 
 export interface Effects {
   spawn(request: SpawnRequest): Promise<{ threadId: string; environmentId: string | null }>;
-  send(threadId: string, text: string, senderThreadId?: string, attachments?: readonly Attachment[]): Promise<void>;
+  send(threadId: string, text: string, senderThreadId?: string, attachments?: readonly Attachment[], sendAt?: number): Promise<void>;
   retry(threadId: string): Promise<void>;
+  quotaFailureDetail(threadId: string, requestId: string): Promise<string | null>;
+  threadInfo(threadId: string): ReturnType<BbPluginApi["sdk"]["threads"]["get"]>;
+  threadModel(threadId: string): Promise<string | null>;
+  scheduleQuotaRetry(wait: QuotaWait): Promise<string | null>;
+  wakeQuotaRetry(wait: QuotaWait): Promise<void>;
+  cancelQuotaRetry(wait: QuotaWait): Promise<void>;
+  setAgentBinding(threadId: string, projectId: string, agentId: string): Promise<void>;
+  clearAgentBinding(threadId: string): Promise<void>;
   /** Change the model an existing thread runs on. */
   switchModel(threadId: string, model: string, reasoningLevel: string): Promise<void>;
   /** The worktree a thread runs in; null until bb has provisioned it. */
@@ -60,6 +78,8 @@ export interface Effects {
    * checkout holds the standing agents).
    */
   archiveWorktree(environmentId: string): Promise<boolean>;
+  /** Keep a finished assessor's transcript in the archive. */
+  archiveThread(threadId: string): Promise<void>;
   /** Unpin a standing agent's thread once a fresh one replaces it. Must not throw. */
   unpin(threadId: string): void;
   /** Give a workspace a new name in bb's sidebar. Best effort. */
@@ -74,6 +94,42 @@ export interface Effects {
   notify(title: string, body: string, threadId: string): void;
   /** Tell open pages to refetch. Must not throw. */
   changed(): void;
+  /** Run `fn` after `ms` milliseconds (a timer; lost on restart, which is acceptable). */
+  later(ms: number, fn: () => void): void;
+  /** Run a command in a bb terminal in the thread's workspace; it outlives the thread's turn. Returns the terminal id. */
+  startBackground?(threadId: string, command: string, title: string): Promise<string>;
+  /** A background terminal's state and the end of its output; null when it is gone. */
+  backgroundStatus?(terminalId: string): Promise<{ running: boolean; exitCode: number | null; tail: string } | null>;
+  /** The project's main checkout folder, or null. */
+  projectRoot?(projectId: string): Promise<string | null>;
+  /** How many lines a file has, or null when it cannot be read. */
+  fileLines?(path: string): Promise<number | null>;
+  /** Run the project's tracker-states command for these keys; {} when it fails. */
+  trackerStates?(projectId: string, command: string, keys: string[]): Promise<Record<string, string>>;
+  /**
+   * Ticket statuses read from the project's own ticket files ("open", "done",
+   * "cancelled"), or null when the project keeps no tickets in the factory.
+   */
+  ticketStates?(projectId: string, keys: string[]): Record<string, string> | null;
+  /**
+   * What a ticket's own file says about starting it: its `blocked_by` keys not
+   * yet done or canceled, and whether its plan records a passed plan review.
+   * Null when the project keeps no tickets in the factory or has no such ticket.
+   */
+  ticketFacts?(projectId: string, key: string): { openBlockers: string[]; planReviewed: boolean } | null;
+  /**
+   * A ticket's pipeline finished (its ship stage reported complete): mark the
+   * ticket, and the small bugs riding with it, done in the project's tickets
+   * when the report names the merged pull request; otherwise leave them open.
+   * Closure must not depend on the ship skill remembering (one ticket stayed open
+   * for days after merging inside another ticket's pull request).
+   */
+  ticketsShipped?(projectId: string, keys: string[], summary: string): Promise<void>;
+  /**
+   * Run the project's check-verify command for a ticket whose check the founder
+   * approved. `refused` carries the command's explanation; errors approve.
+   */
+  verifyCheck?(projectId: string, command: string, args: { key: string; threadId: string; since: number }): Promise<{ refused: string | null; confirm?: string | null }>;
   log(message: string): void;
 }
 
@@ -88,8 +144,79 @@ const ACTIVE = new Set<Item["status"]>([
   "failed",
 ]);
 const CLOSED = new Set<Item["status"]>(["done", "archived", "cancelled"]);
+/** The lane the founder marks urgent. Its tickets, like small bugs, run outside the running cap. */
+export const URGENT_LANE = "Urgent";
+
+/**
+ * Small fixes and urgent tickets run outside the running-stage cap : one ticket, an urgent fix for one user, sat queued
+ * behind six running stages.
+ */
+export function outsideRunningCap(item: Pick<Item, "pipeline" | "lane">): boolean {
+  return item.pipeline === SMALL_BUG_PIPELINE || item.lane.trim().toLowerCase() === URGENT_LANE.toLowerCase();
+}
+
+/** Past this, a standing agent is asked to trim its memory file. */
+export const MEMORY_LINE_LIMIT = 150;
+
+/**
+ * Where building starts in a pipeline: the stage after the owner's plan
+ * review, or the first stage of one that starts at the build. -1 for the small
+ * bug's own pipeline, whose single stage is its owner's.
+ */
+export function buildStageIndex(config: Config, pipeline: string): number {
+  const stages = config.pipelines[pipeline] ?? [];
+  const review = stages.findIndex((id) => config.stages[id]?.owner === true && config.stages[id]?.review === true);
+  if (review !== -1) return review + 1 < stages.length ? review + 1 : -1;
+  return stages.length === 0 || config.stages[stages[0]!]?.owner === true ? -1 : 0;
+}
+/**
+ * How long a thread that stopped twice may stay quiet before the founder hears
+ * of it. An agent waiting on a background job (local CI, a live replay) ends
+ * its turn and is woken when the job finishes; two quick idles were raised to
+ * them as "stopped" . Waking within the grace cancels it.
+ */
+function stallGraceMs(): number {
+  const raw = Number((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.SOLO_FACTOR_STALL_GRACE_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 15 * 60_000;
+}
+
 /** What an issue owner asks the founder; only the ticket ending closes these unanswered. */
 const OWNER_QUESTIONS = new Set<InboxKind>(["question", "todo", "test"]);
+
+/**
+ * How long a declared wait may run before the stage is nudged: its stated
+ * length plus ten minutes, else half an hour. Stages sat one to two hours on
+ * waits whose background job had died with their turn.
+ */
+export function staleWaitMs(note: string): number {
+  const override = Number(process.env.SOLO_FACTOR_STALE_WAIT_MS);
+  if (Number.isFinite(override) && process.env.SOLO_FACTOR_STALE_WAIT_MS !== undefined) return override;
+  const stated = note.match(/(\d+(?:\.\d+)?)\s*-?\s*(minutes?|mins?|m\b|hours?|hrs?|h\b)/i);
+  if (stated === null) return 30 * 60_000;
+  const amount = Number(stated[1]) * (/^h/i.test(stated[2]!) ? 60 : 1);
+  return (amount + 10) * 60_000;
+}
+
+/** Pauses before each retry of a turn the connection dropped: 1, 2, 5, 10 and 20 minutes. */
+export const TRANSIENT_RETRY_DELAYS_MS = [60_000, 120_000, 300_000, 600_000, 1_200_000];
+
+/** One resume note per thread in this window, however many interruptions. */
+export const RESUME_DEDUPE_MS = 10 * 60_000;
+
+export const RESUME_AFTER_RESTART =
+  "The Mac restarted and cut off your last turn. Carry on where you left off: check your branch and workspace, and restart any background job the restart killed (a test or QA run, a CI watch, a ship-turn land, a dev deploy). Then continue. If you run a factory stage, report it to the factory as usual.";
+
+/** How long after an interruption to resume, so the host is back first. */
+/** Checks shorten the pauses with SOLO_FACTOR_TRANSIENT_RETRY_MS. */
+function transientRetryDelayMs(attempt: number): number {
+  const raw = Number(process.env.SOLO_FACTOR_TRANSIENT_RETRY_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : TRANSIENT_RETRY_DELAYS_MS[attempt]!;
+}
+
+function resumeDelayMs(): number {
+  const raw = Number(process.env.SOLO_FACTOR_RESUME_DELAY_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 30_000;
+}
 
 /** Inbox entries a message from the founder answers. The rest clear when the thread itself recovers. */
 const REPLIABLE = new Set<InboxKind>(["question", "todo", "test", "blocked", "check"]);
@@ -111,6 +238,12 @@ export interface EnqueueInput {
   tier?: number | null;
   builder?: "ui" | "fullstack" | null;
   originThreadId?: string | null;
+  /**
+   * A small bug runs on its own instead of riding with a planned ticket, and is
+   * taken off one it already rides with: one ticket gated a promotion that night
+   * but rode with a ticket queued behind three others.
+   */
+  alone?: boolean;
 }
 
 export interface StageDoneInput {
@@ -217,7 +350,8 @@ export class FactoryEngine {
   enqueue(input: EnqueueInput): Promise<Item> {
     return this.exclusive(async () => {
       const config = this.store.getConfig(input.projectId);
-      const pipeline = input.pipeline ?? config.defaultPipeline;
+      const facts = this.effects.ticketFacts?.(input.projectId, input.key.trim()) ?? null;
+      const pipeline = input.pipeline ?? (facts?.planReviewed === true ? this.pastPlanReview(config, config.defaultPipeline) : config.defaultPipeline);
       if (config.pipelines[pipeline] === undefined) {
         throw new FactoryError(
           `Unknown pipeline "${pipeline}". Known: ${Object.keys(config.pipelines).join(", ")}.`,
@@ -231,10 +365,17 @@ export class FactoryEngine {
         );
       }
       const riding = this.hostOf(input.projectId, key);
-      if (riding !== null) throw new FactoryError(`${key} is already in the factory, riding with ${riding.key}.`);
+      if (riding !== null && !(input.alone === true && pipeline === SMALL_BUG_PIPELINE)) {
+        throw new FactoryError(`${key} is already in the factory, riding with ${riding.key}. To run it on its own: enqueue it again with --alone.`);
+      }
+      if (riding !== null) {
+        this.store.saveItem({ ...riding, riders: riding.riders.filter((rider) => rider.key.toUpperCase() !== key.toUpperCase()) });
+        const owner = this.ownerThread(riding);
+        if (owner !== null) await this.effects.send(owner, `${key} no longer rides with ${riding.key}: it now runs on its own.`).catch(() => undefined);
+      }
       const givenLane = (input.lane ?? "").trim();
       const bug = { key, title: input.title.trim(), brief: (input.brief ?? "").trim() };
-      if (pipeline === SMALL_BUG_PIPELINE) {
+      if (pipeline === SMALL_BUG_PIPELINE && input.alone !== true) {
         const host = await this.rideAlong(input.projectId, bug, givenLane || undefined);
         if (host !== null) {
           this.effects.changed();
@@ -244,13 +385,43 @@ export class FactoryEngine {
       const item = this.newItem(input.projectId, bug, givenLane || "Lane 1", pipeline, {
         tier: input.tier ?? null,
         builder: input.builder ?? null,
-        waitingOn: [],
+        // A ticket waits for its open blockers before it starts at all, plan review
+        // included (founder, 30 Nov 2026: one ticket began plan review behind another ticket).
+        waitingOn: this.openBlockers(input.projectId, key),
         originThreadId: input.originThreadId ?? null,
       });
       await this.scheduleLocked(input.projectId);
       this.effects.changed();
       return this.store.getItem(item.id) ?? item;
     });
+  }
+
+  /**
+   * The pipeline that runs the rest of `pipeline` from its build, for a ticket
+   * whose plan is already reviewed; `pipeline` itself when none is configured.
+   * The Architect re-queued one ticket with a reviewed plan, and it would have
+   * been reviewed again.
+   */
+  private pastPlanReview(config: Config, pipeline: string): string {
+    const build = buildStageIndex(config, pipeline);
+    if (build <= 0) return pipeline;
+    const rest = (config.pipelines[pipeline] ?? []).slice(build).join("|");
+    return Object.keys(config.pipelines).find((name) => config.pipelines[name]!.join("|") === rest) ?? pipeline;
+  }
+
+  /**
+   * A ticket's blockers that are still open: its ticket file's `blocked_by`
+   * keys, less any that finished here (its ticket file catches up a moment
+   * later). The Architect queued one ticket behind four open tickets, and it
+   * would have built at once.
+   */
+  private openBlockers(projectId: string, key: string): string[] {
+    const open = this.effects.ticketFacts?.(projectId, key)?.openBlockers ?? [];
+    if (open.length === 0) return [];
+    const finished = new Set(
+      this.store.listItems(projectId).filter((item) => item.status === "done" || item.status === "archived").map((item) => item.key.toUpperCase()),
+    );
+    return open.filter((blocker) => !finished.has(blocker.toUpperCase()));
   }
 
   /** Move a ticket to another lane and/or slot. Running work is not interrupted. */
@@ -317,7 +488,7 @@ export class FactoryEngine {
             // starts, and whether the founder has parked it.
             const waiting =
               existing.status === "queued"
-                ? { ...existing, tier: entry.tier ?? existing.tier, builder: entry.builder ?? existing.builder, waitingOn: entry.waitingOn ?? [], pipeline, parked: entry.parked === true, title: entry.title.trim() || existing.title }
+                ? { ...existing, tier: entry.tier ?? existing.tier, builder: entry.builder ?? existing.builder, waitingOn: this.withBlockers(projectId, key, true, entry.waitingOn ?? []), pipeline, parked: entry.parked === true, title: entry.title.trim() || existing.title }
                 : existing;
             if (waiting !== existing) this.store.saveItem(waiting);
             if (existing.lane === laneName) continue;
@@ -331,7 +502,7 @@ export class FactoryEngine {
               report.push(`${key}: rides with ${host.key}`);
               continue;
             }
-            this.newItem(projectId, fresh, laneName, pipeline, { tier: entry.tier ?? null, builder: entry.builder ?? null, waitingOn: entry.waitingOn ?? [], parked: entry.parked === true, originThreadId });
+            this.newItem(projectId, fresh, laneName, pipeline, { tier: entry.tier ?? null, builder: entry.builder ?? null, waitingOn: this.withBlockers(projectId, key, true, entry.waitingOn ?? []), parked: entry.parked === true, originThreadId });
             report.push(`${key}: queued in "${laneName}"`);
           }
         }
@@ -372,6 +543,22 @@ export class FactoryEngine {
       this.store.saveItem({ ...current.item, working: false });
       this.effects.changed();
     });
+  }
+
+  /**
+   * Stage threads the factory last saw mid-turn. After a restart (the
+   * founder's Mac rebooting with tickets in flight) a turn bb cut off sends
+   * no idle event, so these are checked against bb once the plugin is up.
+   */
+  workingThreads(): string[] {
+    const out: string[] = [];
+    for (const item of this.store.listItems()) {
+      if (item.status !== "running" || !item.working) continue;
+      const stageId = currentStageId(this.store, item);
+      const threadId = stageId === null || stageId === undefined ? undefined : item.threads[stageId];
+      if (threadId !== undefined) out.push(threadId);
+    }
+    return out;
   }
 
   /** Put a waiting ticket just before another waiting ticket of its lane, or last. */
@@ -436,15 +623,156 @@ export class FactoryEngine {
     });
   }
 
+  /** Keys of tickets the factory still holds open, for asking the tracker. */
+  openTicketKeys(projectId: string): string[] {
+    // Recently finished tickets too: one canceled in the tracker after its
+    // pipeline ended must not stay "merged" on the board .
+    const recent = Date.now() - 14 * 24 * 60 * 60_000;
+    const items = this.store.listItems(projectId).filter((item) => !CLOSED.has(item.status) || (item.status === "done" && item.updatedAt >= recent));
+    // Blockers named by waiting tickets are asked about too, so a wait on a
+    // ticket the factory does not hold clears when the tracker closes it.
+    return [...new Set([...items.map((item) => item.key), ...items.flatMap((item) => item.waitingOn)].map((key) => key.toUpperCase()))];
+  }
+
+  /** Ask the tracker about every open ticket and follow what it says. */
+  async followTracker(projectId: string): Promise<string[]> {
+    const command = this.store.getConfig(projectId).trackerStatesCommand.trim();
+    const keys = this.openTicketKeys(projectId);
+    if (keys.length === 0) return [];
+    // A project whose tickets live here is its own tracker: read the files, run no command.
+    const fromTickets = this.effects.ticketStates?.(projectId, keys) ?? null;
+    if (fromTickets !== null) return this.reconcileTracker(projectId, fromTickets);
+    if (command === "" || this.effects.trackerStates === undefined) return [];
+    const states = await this.effects.trackerStates(projectId, command, keys);
+    return this.reconcileTracker(projectId, states);
+  }
+
+  /**
+   * Follow the tracker for tickets the factory still holds open. A ticket
+   * cancelled there is cancelled here; one done there (merged) is done here.
+   * One ticket was cancelled in the tracker and sat as "needs you" with nothing
+   * in the inbox; another merged by hand and stayed "failed".
+   * A ticket whose agent is mid-turn waits for the next check, so a ship
+   * stage finishing its own report is never overtaken.
+   */
+  reconcileTracker(projectId: string, states: Record<string, string>): Promise<string[]> {
+    return this.exclusive(async () => {
+      const report: string[] = [];
+      const config = this.store.getConfig(projectId);
+      const closedThere = (key: string) => {
+        const state = states[key] ?? states[key.toUpperCase()];
+        return state === "done" || state === "cancelled";
+      };
+      for (const item of this.store.listItems(projectId)) {
+        if (item.status !== "queued" || !item.waitingOn.some(closedThere)) continue;
+        const cleared = item.waitingOn.filter(closedThere);
+        this.store.saveItem({ ...item, waitingOn: item.waitingOn.filter((key) => !closedThere(key)) });
+        report.push(`${item.key}: no longer waits on ${cleared.join(", ")} (closed in the tracker)`);
+      }
+      for (const item of this.store.listItems(projectId)) {
+        // A finished item whose ticket was canceled is canceled: the board
+        // showed one ticket as merged after its rider alone shipped.
+        if (item.status === "done" && (states[item.key] ?? states[item.key.toUpperCase()]) === "cancelled") {
+          this.store.saveItem({ ...item, status: "cancelled", riders: [] });
+          report.push(`${item.key}: finished here but canceled in the tracker`);
+          continue;
+        }
+        if (CLOSED.has(item.status)) continue;
+        const state = states[item.key] ?? states[item.key.toUpperCase()];
+        if (state !== "done" && state !== "cancelled") continue;
+        if (item.working && item.status === "running") continue;
+        this.closeEntriesFor(item.id, { all: true });
+        if (state === "cancelled") {
+          this.store.saveItem({ ...item, status: "cancelled", riders: [] });
+          await this.rehome(item);
+          const stageId = currentStageId(this.store, item);
+          const threadId = stageId === undefined ? undefined : item.threads[stageId];
+          if (threadId !== undefined && item.status !== "queued") {
+            await this.effects.send(threadId, `${item.key} was cancelled in the tracker, so the factory has closed it. Stop work on it; there is nothing to report.`).catch(() => undefined);
+          }
+          report.push(`${item.key}: cancelled in the tracker`);
+        } else {
+          const stages = config.pipelines[item.pipeline] ?? [];
+          this.store.saveItem({ ...item, status: "done", stageIndex: stages.length });
+          report.push(`${item.key}: done in the tracker`);
+        }
+        this.effects.log(report[report.length - 1]!);
+      }
+      if (report.length > 0) {
+        await this.scheduleLocked(projectId);
+        this.effects.changed();
+      }
+      return report;
+    });
+  }
+
   cancel(itemId: string): Promise<Item> {
     return this.exclusive(async () => {
       const item = this.requireItem(itemId);
+      for (const threadId of new Set([...Object.values(item.threads), this.ownerThread(item)])) {
+        if (threadId !== null) await this.discardQuotaWait(threadId);
+      }
       const saved = this.store.saveItem({ ...item, status: "cancelled", riders: [] });
       this.closeEntriesFor(item.id, { all: true });
-      await this.rehome(item);
+      // A finished ticket's riders shipped with it (one ticket rode another ticket's
+      // ship): only an unfinished ticket's riders need a new ride.
+      if (item.status !== "done") await this.rehome(item);
       await this.scheduleLocked(item.projectId);
       this.effects.changed();
       return saved;
+    });
+  }
+
+  /**
+   * Why the founder cannot move `key` off the Board from the ticket panel, in
+   * one plain line, or null when they can. A ticket the factory has started (any
+   * stage) stays until that work finishes or is stopped from its thread; so
+   * does a small bug riding with one (founder).
+   */
+  boardHold(projectId: string, key: string): string | null {
+    const item = this.store.findItemByKey(projectId, key.trim());
+    const upper = key.trim().toUpperCase();
+    if (item !== null && !CLOSED.has(item.status) && item.status !== "queued") {
+      const stageId = currentStageId(this.store, item);
+      const stage = stageId === undefined ? "work" : (this.store.getConfig(projectId).stages[stageId]?.label ?? stageId);
+      return `${upper} is in ${stage} in the Factory, so it stays on the Board until that finishes or is stopped from its thread.`;
+    }
+    const host = this.hostOf(projectId, upper);
+    if (host !== null && host.status !== "queued") {
+      return `${upper} rides with ${host.key}, which the Factory is working on, so it stays on the Board until that finishes.`;
+    }
+    return null;
+  }
+
+  /**
+   * The founder moved `key` off the Board (to backlog, later, done or
+   * canceled) before the factory started it: its queued item leaves the lane
+   * at once, the lane re-sequences, and its small bugs find another ride. A
+   * small bug riding with a waiting ticket just stops riding.
+   */
+  releaseQueued(projectId: string, key: string): Promise<string | null> {
+    return this.exclusive(async () => {
+      const upper = key.trim().toUpperCase();
+      if (this.boardHold(projectId, upper) !== null) return null;
+      const item = this.store.findItemByKey(projectId, upper);
+      let report: string | null = null;
+      if (item !== null && item.status === "queued") {
+        this.store.saveItem({ ...item, status: "cancelled", riders: [] });
+        this.closeEntriesFor(item.id, { all: true });
+        await this.rehome(item);
+        report = `${item.key}: left ${item.lane} (moved off the Board by the founder)`;
+      } else {
+        const host = this.hostOf(projectId, upper);
+        if (host !== null && host.status === "queued") {
+          this.store.saveItem({ ...host, riders: host.riders.filter((rider) => rider.key.toUpperCase() !== upper) });
+          report = `${upper}: no longer rides with ${host.key} (moved off the Board by the founder)`;
+        }
+      }
+      if (report === null) return null;
+      this.effects.log(report);
+      await this.scheduleLocked(projectId);
+      this.effects.changed();
+      return report;
     });
   }
 
@@ -478,16 +806,83 @@ export class FactoryEngine {
     const items = this.store.listItems(projectId);
     // One ticket in flight per lane. How many lanes exist is decided where the
     // lanes are made (the sequencing skill caps them), not here.
+    const cap = config.maxRunningStages;
+    let running = this.runningCount(projectId);
+    // A ticket held for a free slot (approved at the founder gate while the
+    // factory was full) goes before any new start.
+    const resuming = items.filter((item) => item.status === "queued" && item.resumePending).sort((a, b) => a.updatedAt - b.updatedAt);
+    for (const item of resuming) {
+      if (running >= cap && !outsideRunningCap(item)) continue;
+      await this.runStage({ ...item, status: "running", resumePending: false }, config);
+      if (!outsideRunningCap(item)) running += 1;
+    }
     const lanes = [...new Set(items.map((item) => item.lane))];
     for (const lane of lanes) {
-      // Parked ("Later") tickets are never started and never hold up the lane.
-      const head = items.find((item) => item.lane === lane && !CLOSED.has(item.status) && !item.parked);
-      if (head === undefined || head.status !== "queued" || head.waitingOn.length > 0) continue;
-      await this.runStage(head, config);
+      // One ticket with work in progress per lane. A ticket waiting only on the
+      // founder's phone check runs nothing and costs no memory, so the lane
+      // starts its next free ticket meanwhile (founder, 28 Nov 2026: they may not
+      // review for days, and urgent fixes queued behind their checks). Parked
+      // ("Later") tickets never start.
+      const open = items.filter((item) => item.lane === lane && !CLOSED.has(item.status));
+      if (open.some((item) => (item.status !== "queued" && item.status !== "needs-founder") || item.resumePending)) continue;
+      // A ticket still waiting on another is skipped, and the next free one in
+      // the lane starts: lane order is a preference, and a real dependency is a
+      // wait. Lane 3 sat idle behind one blocked ticket with six free behind it
+      //.
+      const next = open.find((item) => item.status === "queued" && !item.parked && !this.stillWaiting(item, items));
+      if (next === undefined || (running >= cap && !outsideRunningCap(next))) continue;
+      await this.runStage(next, config);
+      if (!outsideRunningCap(next)) running += 1;
     }
   }
 
+  /** The schedule's waits, plus the ticket's open blockers when it would start its build next. */
+  private withBlockers(projectId: string, key: string, atBuild: boolean, waits: string[]): string[] {
+    if (!atBuild) return waits;
+    const upper = new Set(waits.map((wait) => wait.toUpperCase()));
+    return [...waits, ...this.openBlockers(projectId, key).filter((blocker) => !upper.has(blocker.toUpperCase()))];
+  }
+
+  /**
+   * A wait holds while the ticket it names is still open here. One that
+   * merged or was cancelled no longer holds, so the next ticket starts when
+   * its blocker lands rather than at the next sync. A name the factory does
+   * not hold (a blocker off the board) holds until a sync drops it.
+   */
+  private stillWaiting(item: Item, items: Item[]): boolean {
+    return item.waitingOn.some((key) => {
+      const named = items.filter((candidate) => candidate.key.toUpperCase() === key.toUpperCase());
+      if (named.some((candidate) => !CLOSED.has(candidate.status))) return true;
+      // Only a finished ticket releases a wait. One cancelled here may still be
+      // open in the tracker (one ticket rode with another ticket's work):
+      // it holds until the tracker reports it closed (followTracker drops it).
+      return !named.some((candidate) => candidate.status === "done" || candidate.status === "archived");
+    });
+  }
+
   // ----------------------------------------------------------------- stages
+
+  /** Stages with an agent at work (or its owner working on it), across lanes. */
+  private runningCount(projectId: string, exceptId: string | null = null): number {
+    return this.store.listItems(projectId).filter((item) =>
+      item.id !== exceptId && !outsideRunningCap(item) && (item.status === "running" || item.status === "with-owner" || item.status === "with-planner")).length;
+  }
+
+  /**
+   * Start a stage that adds a running agent (a ticket coming back from the
+   * founder gate, a re-review), or hold it for the next free slot when the
+   * factory already runs its limit. A ticket already running that moves to its
+   * next stage adds nothing and starts at once.
+   */
+  private async startOrDefer(item: Item, config: Config, handover = ""): Promise<Item> {
+    const before = this.store.getItem(item.id);
+    if (before?.status === "running" || outsideRunningCap(item) || this.runningCount(item.projectId, item.id) < config.maxRunningStages) {
+      return this.runStage({ ...item, resumePending: false }, config, handover);
+    }
+    const held = this.store.saveItem({ ...item, status: "queued", resumePending: true, working: false });
+    this.effects.log(`${item.key}: waiting for a free running slot (${config.maxRunningStages} agents are working).`);
+    return held;
+  }
 
   private async runStage(item: Item, config: Config, handover = ""): Promise<Item> {
     const stageId = config.pipelines[item.pipeline]?.[item.stageIndex];
@@ -512,11 +907,13 @@ export class FactoryEngine {
             ? ""
             : `Handoff from the previous stage:\n${item.lastSummary}`,
       }).trim(),
-      stageProtocol(item, stage.label, stage.review, stage.owner),
+      stageProtocol(item, stage.label, stage.review, stage.owner, item.stageIndex === (config.pipelines[item.pipeline]?.length ?? 0) - 1),
     ]
       .filter((part) => part !== "")
       .join("\n\n");
     try {
+      const previous = item.threads[stageId];
+      if (previous !== undefined) await this.discardQuotaWait(previous);
       const workspace = await this.workspaceOf(item);
       const { threadId, environmentId } = await this.effects.spawn({
         projectId: item.projectId,
@@ -543,7 +940,7 @@ export class FactoryEngine {
       return this.store.saveItem({
         ...item,
         status: "running",
-        nudged: false,
+        nudged: false, stallOwnerSent: false, waitingNote: null, waitingSince: null, background: null, pr: null, resumePending: false,
         working: true,
         environmentId: workspace ?? environmentId,
         threads: { ...item.threads, [stageId]: threadId },
@@ -560,18 +957,118 @@ export class FactoryEngine {
    * fresh thread: for work that changed after it was reviewed. The issue
    * owner, the Architect, or the founder's CLI asks for it.
    */
+  /**
+   * Start the current stage again in a fresh thread, or (owner) replace the
+   * issue owner, when the thread died: after the 28 Nov 2026 outage one ticket's
+   * review thread answered every nudge with "No conversation found".
+   */
+  restartStage(itemId: string, owner = false, options: { stage?: string; handoff?: string } = {}): Promise<Item> {
+    return this.exclusive(async () => {
+      const found = this.requireItem(itemId);
+      // --stage: go back to an earlier stage in a fresh thread, with the owner's
+      // handoff (one ticket's notes needed its build again, but the build thread
+      // was archived and messages to it failed).
+      let item = found;
+      if (options.stage !== undefined && !owner) {
+        const pipeline = this.store.getConfig(found.projectId).pipelines[found.pipeline] ?? [];
+        const index = pipeline.indexOf(options.stage);
+        if (index === -1) throw new FactoryError(`${found.key}'s pipeline has no stage "${options.stage}". Stages: ${pipeline.join(", ")}.`);
+        if (index > found.stageIndex) throw new FactoryError(`${found.key} has not reached ${options.stage}; restart only goes back.`);
+        item = { ...found, stageIndex: index, reworked: true };
+        // Their notes make the check stale: a fresh one comes from the next review.
+        if (item.founderCheck !== null && !item.founderCheck.approved) item = { ...item, founderCheck: { ...item.founderCheck, returned: true } };
+      }
+      if (CLOSED.has(item.status) || item.status === "queued") throw new FactoryError(`${item.key} is ${item.status}; there is no stage to restart.`);
+      const config = this.store.getConfig(item.projectId);
+      const stages = config.pipelines[item.pipeline] ?? [];
+      // A new owner leaves their inbox alone: replacing one ticket's owner cleared its waiting check.
+      if (owner) {
+        const behind = stages.filter((id, index) => index < item.stageIndex && config.stages[id]?.owner === true);
+        const replaced = this.store.saveItem({
+          ...item,
+          ownerThreadId: null,
+          threads: Object.fromEntries(Object.entries(item.threads).filter(([id]) => !behind.includes(id))),
+        });
+        const threadId = await this.ensureOwner(replaced);
+        if (threadId === null) throw new FactoryError(`${item.key}'s current stage is its owner; restart the stage instead (without --owner).`);
+        await this.effects.send(threadId, `You replace ${item.key}'s previous issue owner, whose thread stopped working. Read the ticket, its plan and the factory's state for it, then carry on as its owner.`).catch(() => undefined);
+        this.effects.changed();
+        return this.store.getItem(item.id) ?? replaced;
+      }
+      const stageId = stages[item.stageIndex];
+      if (stageId === undefined) throw new FactoryError(`${item.key} has no current stage.`);
+      this.closeEntriesFor(item.id);
+      const { [stageId]: _dead, ...threads } = item.threads;
+      const started = await this.runStage(
+        { ...item, threads, status: "running", consult: null, nudged: false, stallOwnerSent: false, waitingNote: null, waitingSince: null, working: false },
+        config,
+        [
+          options.handoff?.trim() ? `**From the issue owner:** ${options.handoff.trim()}` : "",
+          options.stage !== undefined
+            ? "This ticket came back to this stage for the work above. The earlier thread for it is closed; read what it left on the branch and in the plan, then do the work."
+            : "The previous thread for this stage stopped working (its session is gone). Start this stage again from the branch's current state; read what the earlier thread left on the branch and in the plan.",
+        ].filter((part) => part !== "").join("\n\n"),
+      );
+      this.effects.log(`${item.key}: ${config.stages[stageId]?.label ?? stageId} restarted in a fresh thread.`);
+      this.effects.changed();
+      return started;
+    });
+  }
+
+  /**
+   * Move a ticket back to an earlier author stage whose thread is still there,
+   * without starting or messaging anything: the issue owner sent the work to
+   * that thread after a later stage stopped. one ticket's builder was at work
+   * while the factory held the ticket at Ship, so its background jobs and its
+   * report were refused (2 Dec 2026). The review after it runs again, fresh.
+   */
+  returnToStage(itemId: string, stageId: string): Promise<Item> {
+    return this.exclusive(async () => {
+      const item = this.requireItem(itemId);
+      if (item.status !== "running" && !WITH_OWNER.has(item.status)) throw new FactoryError(`${item.key} is ${item.status}; only a ticket that is running or with its owner can be returned.`);
+      const config = this.store.getConfig(item.projectId);
+      const stages = config.pipelines[item.pipeline] ?? [];
+      const index = stages.indexOf(stageId);
+      if (index === -1) throw new FactoryError(`${item.key}'s pipeline has no stage "${stageId}". Stages: ${stages.join(", ")}.`);
+      if (index >= item.stageIndex) throw new FactoryError(`${item.key} is not past ${stageId}; return only goes back.`);
+      if (config.stages[stageId]?.review === true) throw new FactoryError(`${stageId} is a review; use bb solo-factor rereview ${item.key}.`);
+      if (item.working) throw new FactoryError(`${item.key}'s current stage is working; wait for it to stop first.`);
+      if (item.background !== null) throw new FactoryError(`${item.key}'s current stage has a background command running; wait for it first.`);
+      const threadId = item.threads[stageId];
+      const thread = threadId === undefined ? null : await this.effects.threadInfo(threadId);
+      if (thread === null || thread.archivedAt !== null || thread.deletedAt !== null) {
+        throw new FactoryError(`${item.key} has no open ${stageId} thread; use bb solo-factor restart ${item.key} --stage ${stageId}.`);
+      }
+      this.closeEntriesFor(item.id);
+      const returned = this.store.saveItem({
+        ...item,
+        status: "running",
+        stageIndex: index,
+        consult: null,
+        nudged: false, stallOwnerSent: false, waitingNote: null, waitingSince: null, pr: null, resumePending: false,
+        working: thread.status === "active",
+        reworked: true,
+      });
+      this.effects.log(`${item.key} returned to ${config.stages[stageId]?.label ?? stageId} in its existing thread.`);
+      this.effects.changed();
+      return returned;
+    });
+  }
+
   rereview(itemId: string): Promise<Item> {
     return this.exclusive(async () => {
       const item = this.requireItem(itemId);
       if (CLOSED.has(item.status) || item.status === "queued") throw new FactoryError(`${item.key} is ${item.status}; there is nothing to review again.`);
       const config = this.store.getConfig(item.projectId);
       const stages = config.pipelines[item.pipeline] ?? [];
-      const reviews = stages.map((id, index) => ({ id, index })).filter(({ id, index }) => index < item.stageIndex && config.stages[id]?.review === true);
+      // A ticket at a review stage reruns that review, not the one before it: on
+      // one ticket rereview at code review went back to plan review.
+      const reviews = stages.map((id, index) => ({ id, index })).filter(({ id, index }) => index <= item.stageIndex && config.stages[id]?.review === true);
       const last = reviews.at(-1);
       if (last === undefined) throw new FactoryError(`${item.key} has no review stage before its current stage.`);
       this.closeEntriesFor(item.id);
-      const started = await this.runStage(
-        { ...item, status: "running", consult: null, nudged: false, stageIndex: last.index, passedReviews: item.passedReviews.filter((id) => id !== last.id), reworked: false },
+      const started = await this.startOrDefer(
+        { ...item, status: "running", consult: null, nudged: false, stallOwnerSent: false, waitingNote: null, waitingSince: null, stageIndex: last.index, passedReviews: item.passedReviews.filter((id) => id !== last.id), reworked: false },
         config,
         "This ticket changed after its last review. Review the complete branch again from scratch; the earlier review is history.",
       );
@@ -598,12 +1095,15 @@ export class FactoryEngine {
     // A check they have not approved holds the ticket at the founder gate, even
     // when it arrived from the gate stage itself or later: once a ship
     // stage sent its check while reporting complete, and the ticket went to
-    // Done unmerged (25 Nov 2026). Approving reruns the gate stage.
+    // Done unmerged. Approving reruns the gate stage.
     const gate = stages.findIndex((id) => config.stages[id]?.founderGate === true);
     if (gate !== -1 && index > gate && item.founderCheck !== null && !item.founderCheck.approved) index = gate;
     if (index >= stages.length) {
-      const done = this.store.saveItem({ ...item, status: "done", stageIndex: stages.length });
+      const done = this.store.saveItem({ ...item, status: "done", stageIndex: stages.length, pr: prFromReport(item.lastSummary) });
       this.effects.log(`${item.key} finished its pipeline.`);
+      void this.effects
+        .ticketsShipped?.(item.projectId, [item.key, ...item.riders.map((rider) => rider.key)], done.lastSummary)
+        .catch((error: unknown) => this.effects.log(`closing ${item.key}'s ticket failed: ${error instanceof Error ? error.message : String(error)}`));
       // Its threads stay until the founder archives the workspace themselves; it
       // shows under Done until then (see onGone).
       await this.scheduleLocked(item.projectId);
@@ -614,7 +1114,8 @@ export class FactoryEngine {
       // Everything before this stage is finished; it waits for the founder to
       // try the branch. Approving runs `forward` again from the same place.
       // Resume from just before the gate, so approving runs the gate stage.
-      const held = this.store.saveItem({ ...item, status: "needs-founder", passedReviews: passed, stageIndex: index - 1 });
+      // Nothing works on a ticket held for the founder (the flag stuck on one ticket).
+      const held = this.store.saveItem({ ...item, status: "needs-founder", passedReviews: passed, stageIndex: index - 1, working: false });
       this.openEntry({
         item: held,
         // Their notes on it go to the ticket's owner, so the entry lives there.
@@ -624,9 +1125,31 @@ export class FactoryEngine {
         question: "Built and reviewed. Try it before it ships.",
         context: [ownerSays === "" ? "" : `**From the issue owner:** ${ownerSays}`, item.founderCheck.text].filter((part) => part !== "").join("\n\n"),
       });
+      // The lane's next free ticket starts now, not at the next unrelated event:
+      // a ticket at their check holds no slot.
+      await this.scheduleLocked(item.projectId);
       return held;
     }
-    return this.runStage({ ...item, stageIndex: index, passedReviews: passed }, config);
+    // Its plan is reviewed, but a ticket it is blocked by is still open: it
+    // waits, queued at its build, and the lane starts other work meanwhile.
+    // Only a build not yet begun waits; one returned for rework carries on.
+    if (index === buildStageIndex(config, item.pipeline) && item.threads[stages[index]!] === undefined) {
+      const blockers = this.openBlockers(item.projectId, item.key);
+      if (blockers.length > 0) {
+        const waits = [...item.waitingOn, ...blockers.filter((blocker) => !item.waitingOn.some((wait) => wait.toUpperCase() === blocker.toUpperCase()))];
+        const held = this.store.saveItem({ ...item, status: "queued", stageIndex: index, passedReviews: passed, working: false, resumePending: false, waitingOn: waits });
+        this.effects.log(`${item.key}: plan reviewed; its build waits on ${blockers.join(", ")}.`);
+        const owner = this.ownerThread(item);
+        if (owner !== null) {
+          await this.effects
+            .send(owner, `${item.key}'s build waits until ${blockers.join(", ")} ${blockers.length === 1 ? "is" : "are"} done (its blocked_by). It starts on its own then. Nothing to do now; end your turn.`)
+            .catch(() => undefined);
+        }
+        await this.scheduleLocked(item.projectId);
+        return held;
+      }
+    }
+    return this.startOrDefer({ ...item, stageIndex: index, passedReviews: passed }, config);
   }
 
   stageDone(threadId: string, input: StageDoneInput): Promise<string> {
@@ -689,12 +1212,23 @@ export class FactoryEngine {
       const check = (
         typeof input.founderCheck === "object" ? renderFounderCheck(input.founderCheck) : (input.founderCheck ?? "")
       ).trim();
-      if (check) {
+      // A check they already approved stands for the stages after their gate: one ticket's
+      // ship stage re-sent its check after merging and the approval came back to
+      // their inbox. Rework after their notes returns to a stage before
+      // the gate, which may send a fresh check.
+      const gateIndex = pipeline.findIndex((id) => config.stages[id]?.founderGate === true);
+      // A different check is a new one, though: one ticket's ship stage found the
+      // approved test had run another ticket's server code and sent a fresh check
+      // for them to retry; the old approval stood and the ticket finished unmerged
+      //. Only the same check, re-sent, stands.
+      const pastApprovedGate = item.founderCheck?.approved === true && gateIndex !== -1 && item.stageIndex >= gateIndex &&
+        (check === "" || check === item.founderCheck.text);
+      if (check && !pastApprovedGate) {
         const account = typeof input.founderCheck === "object" ? input.founderCheck.account.trim() : "";
         const screenshots = [...((typeof input.founderCheck === "object" ? input.founderCheck.screenshots : undefined) ?? input.screenshots ?? [])];
         item.founderCheck = { text: check, approved: false, returned: false, account, screenshots };
       }
-      else if (withdrawn !== "") item.founderCheck = null;
+      else if (withdrawn !== "" && !pastApprovedGate) item.founderCheck = null;
 
       if (input.outcome === "blocked") {
         const label = stage?.label ?? stageId;
@@ -707,6 +1241,20 @@ export class FactoryEngine {
         ) {
           this.effects.changed();
           return "Recorded as blocked and sent to this ticket's issue owner, who will either answer you or take it to the founder. The reply arrives in this thread. End your turn.";
+        }
+        // No other owner: the Architect gets it, never the founder's inbox. A
+        // blocked report is not a question; one ticket's CI outage and another ticket's
+        // gates (already asked under one ticket) reached them as noise. The Architect unblocks it or asks them a real question.
+        const architect = this.store.getAgent(item.projectId, "architect").threadId;
+        if (architect !== null && architect !== threadId) {
+          await this.effects.send(
+            architect,
+            `The ${label} stage for ${item.key} (${item.title}) reports it is blocked, and the ticket has no other owner, so it comes to you rather than the founder's inbox. Unblock it and reply with factory_message (to: "${item.key}:${stageId}"), or, only if they alone can decide, ask them with factory_ask_founder in the question format.\n\n${summary}`,
+            threadId,
+          );
+          this.store.saveItem({ ...item, lastSummary: summary, working: false, waitingNote: "blocked; with the Architect (about 240 min)", waitingSince: Date.now(), nudged: false, stallOwnerSent: false });
+          this.effects.changed();
+          return "Recorded as blocked and sent to the Architect, who will answer you or ask the founder if only they can decide. The reply arrives in this thread. End your turn.";
         }
         this.store.saveItem({ ...item, status: "needs-founder", lastSummary: summary });
         this.openEntry({
@@ -735,7 +1283,7 @@ export class FactoryEngine {
           this.store.saveItem({
             ...item,
             status: "running",
-            nudged: false,
+            nudged: false, stallOwnerSent: false, waitingNote: null, waitingSince: null, background: null, pr: null, resumePending: false,
             stageIndex: item.stageIndex - 1,
             passedReviews,
             lastSummary: summary,
@@ -778,7 +1326,7 @@ export class FactoryEngine {
       // Rework after review (their notes, or follow-up on a shipped ticket) is
       // new code: it goes through the review again in a fresh thread.
       const next = await this.forward(
-        { ...item, lastSummary: summary, passedReviews, reworked: false },
+        { ...item, lastSummary: summary, passedReviews, reworked: false, background: null },
         input.rereview === true || item.reworked,
       );
       this.effects.changed();
@@ -976,6 +1524,118 @@ export class FactoryEngine {
   }
 
   /**
+   * A declared wait that has run long past its stated length, with nothing
+   * working, is a stall the idle path never sees: one ticket's reviewer waited on
+   * a 45-minute QA job that ended overnight, the thread never woke, and Lane 2
+   * idled for 8 hours. The stage is told to check on what it was
+   * waiting for, and the Architect hears of it.
+   */
+  checkStaleWaits(projectId: string, now = Date.now()): Promise<string[]> {
+    return this.exclusive(async () => {
+      const report: string[] = [];
+      for (const item of this.store.listItems(projectId)) {
+        if (item.status !== "running" || item.working || item.waitingNote === null || item.waitingSince === null) continue;
+        // A command the factory is running for the stage is watched, not stale.
+        if (item.background !== null) continue;
+        const waited = now - item.waitingSince;
+        if (waited < staleWaitMs(item.waitingNote)) continue;
+        const stageId = currentStageId(this.store, item);
+        const threadId = stageId === undefined ? undefined : item.threads[stageId];
+        if (threadId === undefined || this.store.getQuotaWait(threadId) !== undefined) continue;
+        const minutes = Math.round(waited / 60_000);
+        this.store.saveItem({ ...item, waitingNote: null, waitingSince: null });
+        await this.effects.send(
+          threadId,
+          `You said ${minutes} minutes ago that you were waiting on: ${item.waitingNote}. That is well past the wait you expected. Check on it now: if it finished, carry on with the stage; if it failed, deal with it; if you are genuinely still waiting, call factory_wait again with the new expected time.`,
+        ).catch(() => undefined);
+        const architect = this.store.getAgent(projectId, "architect").threadId;
+        if (architect !== null && architect !== threadId) {
+          await this.effects.send(architect, `${item.key}'s ${stageId} stage had been waiting ${minutes} minutes on "${item.waitingNote}" with nothing running, so the factory nudged it to check and carry on.`).catch(() => undefined);
+        }
+        report.push(`${item.key}: nudged after waiting ${minutes} min on "${item.waitingNote}"`);
+      }
+      if (report.length > 0) this.effects.changed();
+      return report;
+    });
+  }
+
+  /**
+   * A stage says it is waiting on another agent (a re-review, a builder's
+   * head, the owner's answer). Until its thread wakes, quiet is not a stall:
+   * no nudge, no owner alert, no founder entry. The card shows the reason.
+   */
+  /**
+   * Run a long command (a live QA run, a deploy, a CI wait) for the stage in a
+   * bb terminal, which survives the end of the stage's turn, and wake the stage
+   * when it exits. A job a stage started itself died with its turn three times
+   * on 28 Nov 2026, and the stages sat idle for one to two hours.
+   */
+  background(threadId: string, command: string, expectedMinutes: number | null): Promise<string> {
+    return this.exclusive(async () => {
+      const current = this.currentStage(threadId);
+      if (current === null) throw new FactoryError("Only a ticket's current stage can run a background command.");
+      if (this.effects.startBackground === undefined) throw new FactoryError("Background commands are not available here.");
+      if (current.item.background !== null) throw new FactoryError(`A background command is already running for ${current.item.key}: ${current.item.background.command}. Wait for it to finish.`);
+      const trimmed = command.trim();
+      if (trimmed === "") throw new FactoryError("Give the command to run.");
+      const terminalId = await this.effects.startBackground(threadId, trimmed, `Background: ${trimmed.slice(0, 40)}`);
+      const expected = expectedMinutes !== null && Number.isFinite(expectedMinutes) && expectedMinutes > 0 ? Math.round(expectedMinutes) : null;
+      this.store.saveItem({
+        ...current.item,
+        background: { terminalId, command: trimmed, startedAt: Date.now(), expectedMinutes: expected },
+        waitingNote: `background command: ${trimmed.slice(0, 200)}${expected === null ? "" : ` (about ${expected} min)`}`,
+        waitingSince: Date.now(),
+        nudged: false,
+        stallOwnerSent: false,
+      });
+      this.quiet.delete(threadId);
+      this.effects.changed();
+      return `Running in a factory terminal (${terminalId}), which keeps going after your turn ends. End your turn now; when the command exits, this thread gets a message with its exit code and last output lines.`;
+    });
+  }
+
+  /** Wake each stage whose background command has exited. */
+  checkBackground(projectId: string): Promise<string[]> {
+    return this.exclusive(async () => {
+      const report: string[] = [];
+      if (this.effects.backgroundStatus === undefined) return report;
+      for (const item of this.store.listItems(projectId)) {
+        if (item.background === null || CLOSED.has(item.status)) continue;
+        const state = await this.effects.backgroundStatus(item.background.terminalId).catch(() => undefined);
+        if (state === undefined || state?.running === true) continue;
+        const stageId = currentStageId(this.store, item);
+        const threadId = stageId === undefined ? undefined : item.threads[stageId];
+        const job = item.background;
+        this.store.saveItem({ ...item, background: null, waitingNote: null, waitingSince: null });
+        if (threadId !== undefined) {
+          const outcome = state === null ? "its terminal is gone (closed or lost), so the result is unknown" : `exit code ${state.exitCode ?? "unknown"}`;
+          await this.effects.send(
+            threadId,
+            `Your background command finished: ${job.command}\n\nResult: ${outcome}.${state?.tail ? `\n\nLast output:\n\`\`\`\n${state.tail}\n\`\`\`` : ""}\n\nCarry on with the stage.`,
+          ).catch(() => undefined);
+        }
+        report.push(`${item.key}: background command finished (${state === null ? "terminal gone" : `exit ${state.exitCode}`})`);
+      }
+      if (report.length > 0) this.effects.changed();
+      return report;
+    });
+  }
+
+  wait(threadId: string, reason: string, expectedMinutes: number | null = null): Promise<string> {
+    return this.exclusive(async () => {
+      const current = this.currentStage(threadId);
+      if (current === null) throw new FactoryError("Only a ticket's current stage can wait.");
+      const stated = reason.trim().slice(0, 280);
+      const note = expectedMinutes !== null && expectedMinutes > 0 ? `${stated} (about ${Math.round(expectedMinutes)} min)` : stated;
+      if (note === "") throw new FactoryError("Say what you are waiting for.");
+      this.store.saveItem({ ...current.item, waitingNote: note, waitingSince: Date.now(), nudged: false, stallOwnerSent: false });
+      this.quiet.delete(threadId);
+      this.effects.changed();
+      return `Waiting on: ${note}. End your turn; a message to this thread wakes you. When the stage is finished, call factory_stage_done.`;
+    });
+  }
+
+  /**
    * Follow-up work on a ticket that shipped, under a new ticket. The owner
    * keeps its thread and the workspace: both move to the new ticket, which
    * starts at the builder with the owner's handoff. The shipped ticket leaves
@@ -1062,7 +1722,8 @@ export class FactoryEngine {
   private async rideAlong(projectId: string, bug: Item["riders"][number], lane: string | undefined): Promise<Item | null> {
     const config = this.store.getConfig(projectId);
     const beforeBuild = (item: Item) => {
-      if (item.status === "queued") return true;
+      // A ticket waiting on another would hold its rider for as long.
+      if (item.status === "queued") return item.waitingOn.length === 0;
       const review = (config.pipelines[item.pipeline] ?? []).findIndex((stageId) => config.stages[stageId]?.owner === true && config.stages[stageId]?.review === true);
       return review !== -1 && item.stageIndex <= review;
     };
@@ -1132,7 +1793,7 @@ export class FactoryEngine {
       ownerNote: "",
       riders: [],
       originThreadId: extra.originThreadId ?? null,
-      nudged: false,
+      nudged: false, stallOwnerSent: false, waitingNote: null, waitingSince: null, background: null, pr: null, resumePending: false,
       createdAt: now,
       updatedAt: now,
     });
@@ -1154,31 +1815,54 @@ export class FactoryEngine {
    * approved (an archived or Done ticket from before the gate held). Its
    * check reopens in their inbox; approving runs the gate stage.
    */
-  reopenCheck(projectId: string, key: string, approved = false): Promise<Item> {
+  reopenCheck(projectId: string, key: string, approved = false, voidApproval = false): Promise<Item> {
     return this.exclusive(async () => {
       const item = this.store.findItemByKey(projectId, key);
       if (item === null) throw new FactoryError(`No ticket "${key}" in this project's factory.`);
-      if (item.founderCheck === null || item.founderCheck.approved) throw new FactoryError(`${key} has no unapproved check to reopen.`);
+      if (item.founderCheck === null) throw new FactoryError(`${key} has no check to reopen.`);
+      // --void: an approval that no longer counts (their test ran another ticket's
+      // code) goes back to them; there was no way to say so .
+      if (item.founderCheck.approved && !voidApproval) throw new FactoryError(`${key}'s check is approved. To send it back to them, pass --void.`);
       const config = this.store.getConfig(projectId);
-      const gate = (config.pipelines[item.pipeline] ?? []).findIndex((id) => config.stages[id]?.founderGate === true);
+      const stages = config.pipelines[item.pipeline] ?? [];
+      const gate = stages.findIndex((id) => config.stages[id]?.founderGate === true);
       if (gate === -1) throw new FactoryError(`${key}'s pipeline has no founder gate.`);
       this.closeEntriesFor(item.id);
       // --approved: they already approved it elsewhere (a re-asked question), so it goes straight to the gate stage.
-      const founderCheck = approved ? { ...item.founderCheck, approved: true } : item.founderCheck;
-      const held = await this.forward({ ...item, status: "running", stageIndex: gate - 1, founderCheck }, false);
+      const founderCheck = { ...item.founderCheck, approved: approved && !voidApproval, returned: false };
+      // A ticket whose workspace was archived with it continues in the owner's
+      // restored workspace, with fresh threads from the gate on.
+      let { environmentId, threads } = item;
+      if (CLOSED.has(item.status)) {
+        const owner = item.ownerThreadId ?? stages.filter((id) => config.stages[id]?.owner === true).map((id) => item.threads[id]).find((id) => id !== undefined);
+        const restored = owner === undefined ? null : await this.effects.environmentOf(owner).catch(() => null);
+        if (restored !== null && restored !== environmentId) {
+          environmentId = restored;
+          threads = Object.fromEntries(Object.entries(threads).filter(([id]) => stages.indexOf(id) < gate));
+        }
+      }
+      const held = await this.forward({ ...item, status: "running", stageIndex: gate - 1, founderCheck, environmentId, threads }, false);
       this.effects.changed();
       return held;
     });
   }
 
-  approveCheck(entryId: string): Promise<Item> {
+  /**
+   * `untested`: they confirmed approving a build they have not tried. Without it, a
+   * check the project says they never tried comes back as `needsConfirm`, so a
+   * stray tap cannot ship it .
+   */
+  async approveCheck(entryId: string, untested = false): Promise<Item | { needsConfirm: string }> {
+    const confirm = await this.verifyBeforeApproving(entryId);
+    if (confirm !== null && !untested) return { needsConfirm: confirm };
     return this.exclusive(async () => {
       const entry = this.requireOpenEntry(entryId);
       const item = entry.itemId === null ? null : this.store.getItem(entry.itemId);
       if (entry.kind !== "check" || item === null || item.founderCheck === null) {
         throw new FactoryError("That inbox entry is not a check waiting for approval.");
       }
-      this.store.saveInbox({ ...entry, status: "answered", answer: "Approved.", resolvedAt: Date.now() });
+      this.store.saveInbox({ ...entry, status: "answered", answer: confirm !== null ? "Approved without trying it." : "Approved.", resolvedAt: Date.now() });
+      if (confirm !== null) this.effects.log(`${item.key}: the founder approved without trying it (${confirm})`);
       const result = await this.forward(
         { ...item, founderCheck: { ...item.founderCheck, approved: true } },
         false,
@@ -1186,6 +1870,37 @@ export class FactoryEngine {
       this.effects.changed();
       return result;
     });
+  }
+
+  /**
+   * Before a check counts as approved, make sure they tested the ticket's own
+   * server code: lanes keep moving past founder checks, so another branch may
+   * have deployed over the ticket's server code on dev. Runs
+   * outside the lock; the command can take seconds.
+   */
+  /** Throws when they tested the wrong code; returns a question when they seem not to have tried it. */
+  private async verifyBeforeApproving(entryId: string): Promise<string | null> {
+    const entry = this.store.getInbox(entryId);
+    if (entry === null || entry.status !== "open" || entry.kind !== "check" || entry.itemId === null) return null;
+    const item = this.store.getItem(entry.itemId);
+    if (item === null || item.founderCheck === null || item.founderCheck.approved) return null;
+    const command = this.store.getConfig(item.projectId).checkVerifyCommand.trim();
+    if (command === "" || this.effects.verifyCheck === undefined) return null;
+    const threadId = this.checkThread(item);
+    if (threadId === undefined) return null;
+    const { refused, confirm = null } = await this.effects.verifyCheck(item.projectId, command, { key: item.key, threadId, since: entry.createdAt });
+    if (refused !== null) throw new FactoryError(refused);
+    return confirm;
+  }
+
+  /** The thread whose worktree holds the build they are checking: the latest stage that ran. */
+  private checkThread(item: Item): string | undefined {
+    const stages = this.store.getConfig(item.projectId).pipelines[item.pipeline] ?? [];
+    for (let index = Math.min(item.stageIndex, stages.length - 1); index >= 0; index--) {
+      const threadId = item.threads[stages[index] ?? ""];
+      if (threadId !== undefined) return threadId;
+    }
+    return Object.values(item.threads)[0];
   }
 
   /**
@@ -1266,6 +1981,7 @@ export class FactoryEngine {
       const closed = this.store.getInbox(entryId);
       if (delivered && closed !== null && closed.status === "answered") {
         const kept = this.store.saveInbox({ ...closed, answer: answer.trim() || "See the attached." });
+        if (closed.kind === "check") this.effects.later(0, () => void this.warnIfWrongServer(closed, closed.threadId));
         this.effects.changed();
         return kept;
       }
@@ -1276,17 +1992,41 @@ export class FactoryEngine {
       const route = await this.routeOf(entry);
       if (!delivered) await this.effects.send(route.threadId, route.message(text), undefined, attachments);
       const sent = this.store.saveInbox({ ...entry, status: "answered", answer: text, resolvedAt: Date.now() });
+      if (entry.kind === "check") this.effects.later(0, () => void this.warnIfWrongServer(entry, route.threadId));
       if (route.viaOwner !== null) {
         this.holdForOwner(route.viaOwner, route.threadId, { check: true });
       } else if (route.author !== null) {
         const item = this.store.getItem(entry.itemId!)!;
-        this.store.saveItem({ ...item, status: "running", nudged: false, stageIndex: route.author, founderCheck: entry.kind === "check" ? returnedCheck(item) : item.founderCheck });
+        this.store.saveItem({ ...item, status: "running", nudged: false, stallOwnerSent: false, waitingNote: null, waitingSince: null, stageIndex: route.author, founderCheck: entry.kind === "check" ? returnedCheck(item) : item.founderCheck });
       } else {
         this.resumeIfClear(entry.itemId);
       }
       this.effects.changed();
       return sent;
     });
+  }
+
+  /**
+   * Their notes on a check may come from a test that ran another ticket's server
+   * code: one ticket's third test did (dev was held by another ticket), and
+   * only approving was checked. Tell whoever acts on the notes. Never throws.
+   */
+  private async warnIfWrongServer(entry: InboxEntry, threadId: string): Promise<void> {
+    try {
+      const item = entry.itemId === null ? null : this.store.getItem(entry.itemId);
+      if (item === null || this.effects.verifyCheck === undefined || threadId === "") return;
+      const command = this.store.getConfig(item.projectId).checkVerifyCommand.trim();
+      const checkThread = this.checkThread(item);
+      if (command === "" || checkThread === undefined) return;
+      const { refused } = await this.effects.verifyCheck(item.projectId, command, { key: item.key, threadId: checkThread, since: entry.createdAt });
+      if (refused === null) return;
+      await this.effects.send(
+        threadId,
+        `Before acting on the founder's notes on ${item.key}'s check: ${refused}\n\nHis test may have run another ticket's server code, so check whether their notes describe this ticket's behaviour before changing anything. If they may not, ask them to press Run and retest.`,
+      );
+    } catch {
+      // A warning that cannot be worked out is skipped.
+    }
   }
 
   /** Correct what kind of entry something is (a test filed as a decision, say). */
@@ -1321,7 +2061,7 @@ export class FactoryEngine {
         await this.runStage(item, this.store.getConfig(item.projectId));
       } else {
         await this.effects.retry(entry.threadId);
-        if (item !== null) this.store.saveItem({ ...item, status: "running", nudged: false });
+        if (item !== null) this.store.saveItem({ ...item, status: "running", nudged: false, stallOwnerSent: false, waitingNote: null, waitingSince: null });
       }
       const saved = this.store.saveInbox({
         ...entry,
@@ -1415,59 +2155,132 @@ export class FactoryEngine {
           );
           return;
         }
-        this.openEntry({
-          item: asked,
-          threadId,
-          kind: "stalled",
-          from: `Issue owner · ${asked.key}`,
-          question: check
-            ? `${asked.key}'s issue owner stopped twice without acting on your notes.`
-            : `${asked.key}'s issue owner stopped twice without answering the ${stageId} stage.`,
-          context: (lastAssistantText ?? "").slice(0, 2000),
-        });
-        this.effects.changed();
+        const raiseOwner = (): void => {
+          this.openEntry({
+            item: asked,
+            threadId,
+            kind: "stalled",
+            from: `Issue owner · ${asked.key}`,
+            question: check
+              ? `${asked.key}'s issue owner stopped twice without acting on your notes.`
+              : `${asked.key}'s issue owner stopped twice without answering the ${stageId} stage.`,
+            context: (lastAssistantText ?? "").slice(0, 2000),
+          });
+          this.effects.changed();
+        };
+        this.raiseAfterGrace(asked.id, threadId, raiseOwner);
         return;
       }
       const current = this.currentStage(threadId);
       if (current === null || current.item.status !== "running") return;
       const { item, stageId } = current;
       if (this.store.listInbox({ status: "open", threadId }).length > 0) return;
+      // A stage waiting on another agent (a re-review, a builder's head) is
+      // not stalled: one ticket's ship stage waited on a re-review its owner had
+      // started and reached the founder as "stopped twice".
+      if (item.waitingNote !== null) return;
       if (!item.nudged) {
         this.store.saveItem({ ...item, nudged: true });
         await this.effects.send(
           threadId,
-          `You stopped without reporting ${item.key}'s ${stageId} stage to the factory. If the stage is finished, call factory_stage_done. If you need a founder decision, call factory_ask_founder. Otherwise continue the work.`,
+          `You stopped without reporting ${item.key}'s ${stageId} stage to the factory. If the stage is finished, call factory_stage_done. If you are waiting on another agent, call factory_wait with what you are waiting for. If you need a founder decision, call factory_ask_founder. Otherwise continue the work.`,
         );
         return;
       }
-      this.store.saveItem({ ...item, status: "stalled" });
-      this.openEntry({
-        item,
-        threadId,
-        kind: "stalled",
-        from: `${this.store.getConfig(item.projectId).stages[stageId]?.label ?? stageId} · ${item.key}`,
-        question: `${item.key} stopped twice without finishing its ${stageId} stage.`,
-        context: (lastAssistantText ?? "").slice(0, 2000),
+      const raiseStage = (): void => {
+        const latest = this.store.getItem(item.id);
+        if (latest === null || latest.status !== "running" || latest.waitingNote !== null) return;
+        this.store.saveItem({ ...latest, status: "stalled" });
+        this.openEntry({
+          item: latest,
+          threadId,
+          kind: "stalled",
+          from: `${this.store.getConfig(item.projectId).stages[stageId]?.label ?? stageId} · ${item.key}`,
+          question: `${item.key} stopped twice without finishing its ${stageId} stage.`,
+          context: (lastAssistantText ?? "").slice(0, 2000),
+        });
+        this.effects.changed();
+      };
+      // The issue owner gets the stall first; the founder hears only if the
+      // stage is still quiet a grace period after the owner was told.
+      const owner = this.ownerThread(item);
+      if (owner !== null && owner !== threadId && !item.stallOwnerSent) {
+        const alertOwner = async (): Promise<void> => {
+          const latest = this.store.getItem(item.id);
+          if (latest === null || latest.status !== "running" || latest.waitingNote !== null) return;
+          this.store.saveItem({ ...latest, stallOwnerSent: true });
+          await this.effects.send(
+            owner,
+            `${item.key}'s ${stageId} stage stopped twice without reporting to the factory. Its last words: ${JSON.stringify((lastAssistantText ?? "").slice(0, 1500))}\n\nGet it moving: tell it what to do with factory_message (to: "${item.key}:${stageId}"). If it is waiting on work you started, tell it to call factory_wait. Ask the founder with factory_ask_founder only if this needs their decision. If the stage is still quiet after that, the founder is told.`,
+          );
+          // With a grace, quiet for another grace reaches the founder; with
+          // none, the stage's next unreported stop does.
+          if (stallGraceMs() > 0) this.raiseAfterGrace(item.id, threadId, raiseStage);
+        };
+        const armedAt = Date.now();
+        this.quiet.set(threadId, armedAt);
+        const grace = stallGraceMs();
+        const fire = (): void => {
+          void this.exclusive(async () => {
+            if (this.quiet.get(threadId) !== armedAt) return;
+            this.quiet.delete(threadId);
+            await alertOwner();
+          });
+        };
+        if (grace === 0) {
+          this.quiet.delete(threadId);
+          await alertOwner();
+        } else this.effects.later(grace, fire);
+        return;
+      }
+      this.raiseAfterGrace(item.id, threadId, raiseStage);
+    });
+  }
+
+  /** Threads quiet after a nudge, armed with when; waking (onActive) disarms. */
+  private readonly quiet = new Map<string, number>();
+
+  /**
+   * Raise a stall to the founder now, or after the grace if the thread stays
+   * quiet: no new activity, and nothing it asked or reported in between.
+   */
+  private raiseAfterGrace(itemId: string, threadId: string, raise: () => void): void {
+    const grace = stallGraceMs();
+    if (grace === 0) return raise();
+    if (this.quiet.has(threadId)) return;
+    const armedAt = Date.now();
+    this.quiet.set(threadId, armedAt);
+    this.effects.later(grace, () => {
+      void this.exclusive(async () => {
+        if (this.quiet.get(threadId) !== armedAt) return;
+        this.quiet.delete(threadId);
+        if (this.store.listInbox({ status: "open", threadId }).length > 0) return;
+        const item = this.store.getItem(itemId);
+        if (item === null || CLOSED.has(item.status)) return;
+        raise();
       });
-      this.effects.changed();
     });
   }
 
   onActive(threadId: string): Promise<void> {
     return this.exclusive(async () => {
+      // It woke (a background job finished, someone wrote to it): no stall.
+      this.quiet.delete(threadId);
+      this.store.clearQuotaWait(threadId);
       const current = this.currentStage(threadId);
       if (current === null) return;
       const { status } = current.item;
       if (status !== "stalled" && status !== "failed") {
-        if (!current.item.working) {
-          this.store.saveItem({ ...current.item, working: true });
+        // Waking ends a declared wait; at the end of this turn it reports or waits again.
+        if (!current.item.working || current.item.waitingNote !== null) {
+          this.store.saveItem({ ...current.item, working: true, waitingNote: null, waitingSince: null });
           this.effects.changed();
         }
         return;
       }
       // The founder, another agent, or a switch to a fallback model got it
       // moving again.
-      this.store.saveItem({ ...current.item, status: "running", nudged: false, working: true });
+      this.store.saveItem({ ...current.item, status: "running", nudged: false, stallOwnerSent: false, waitingNote: null, waitingSince: null, working: true });
       for (const entry of this.store.listInbox({ status: "open", threadId })) {
         if (entry.kind !== "stalled" && entry.kind !== "failed") continue;
         this.store.saveInbox({
@@ -1486,7 +2299,7 @@ export class FactoryEngine {
   /** provider|model that hit a usage limit -> when it is expected back. */
   private readonly limited = new Map<string, number>();
   /** Threads already moved to their fallback, so one limit is one switch. */
-  private readonly switched = new Set<string>();
+  private readonly switched = new Map<string, string>();
 
   private limitKey(projectId: string, role: Role): string {
     return `${projectId}|${role.providerId}|${role.model}`;
@@ -1517,39 +2330,105 @@ export class FactoryEngine {
   private roleOf(threadId: string): { projectId: string; role: Role } | null {
     const binding = this.store.getBinding(threadId);
     if (binding === null) return null;
-    const config = this.store.getConfig(binding.projectId);
+    const { projectId, agentId } = binding;
+    const config = this.store.getConfig(projectId);
     let roleId: string | undefined;
-    if (binding.agentId !== null) roleId = config.agents[binding.agentId]?.role;
-    else if (binding.stage !== null) {
-      const stage = config.stages[binding.stage];
-      const item = binding.itemId === null ? null : this.store.getItem(binding.itemId);
-      roleId = stage === undefined ? undefined : stageRoleId(stage, item);
+    if (agentId !== null && this.store.getAgent(projectId, agentId).threadId === threadId) {
+      roleId = config.agents[agentId]?.role;
+    } else {
+      const current = this.currentStage(threadId);
+      if (current !== null && !CLOSED.has(current.item.status)) {
+        const stage = config.stages[current.stageId];
+        roleId = stage === undefined ? undefined : stageRoleId(stage, current.item);
+      } else if (this.ownedBy(threadId) !== null) {
+        roleId = "plan-review";
+      }
     }
     const role = roleId === undefined ? undefined : config.roles[roleId];
-    return role === undefined ? null : { projectId: binding.projectId, role };
+    return role === undefined ? null : { projectId, role };
+  }
+
+  private async quotaReset(event: PluginTurnFailedEvent, providerId: string) {
+    const now = Date.now();
+    const blocked = event.rateLimits?.windows.filter((window) => window.status === "blocked") ?? [];
+    const knownResets = blocked.flatMap((window) =>
+      window.resetsAtMs !== null && window.resetsAtMs > now ? [window.resetsAtMs] : []);
+    const hasCompleteReset = knownResets.length > 0 && knownResets.length === blocked.length;
+    // Claude can fail with a reset in the error detail while the last
+    // structured snapshot still says the account is allowed.
+    const detail = providerId === "claude-code" && event.errorInfo?.category === "rate-limit" && !hasCompleteReset
+      ? await this.effects.quotaFailureDetail(event.threadId, event.requestId).catch(() => null)
+      : null;
+    const claudeReset = detail === null ? null : claudeResetFromDetail(detail, now);
+    const reportedReset = hasCompleteReset ? Math.max(...knownResets)
+      : claudeReset === null ? null : Math.max(claudeReset, ...knownResets);
+    const resetsAt = reportedReset ?? Math.max(now + 60 * 60_000, ...knownResets);
+    const hasSharedClaudeLimit = providerId === "claude-code" &&
+      (claudeReset !== null || blocked.some((window) => window.providerKey === "five_hour" || window.providerKey === "seven_day"));
+    return { resetsAt, reportedReset, hasSharedClaudeLimit };
   }
 
   /**
    * A factory thread's turn failed on a usage limit. If its role names a
    * fallback, move the thread to it and rerun the turn, and start that role's
    * new threads on the fallback until the limit resets. Returns whether it
-   * switched; when it did not, the failure reaches the founder as usual.
+   * switched or queued a retry; otherwise the failure goes to the Architect.
    */
-  onLimit(threadId: string, resetsAtMs: number | null): Promise<boolean> {
+  onLimit(event: PluginTurnFailedEvent): Promise<boolean> {
     return this.exclusive(async () => {
+      const { threadId, rateLimits } = event;
+      const assessment = findAssessmentByThread(threadId);
+      if (assessment !== null) {
+        if (!assessment.done) await this.recoverAssessment(assessment, event);
+        return true;
+      }
       const found = this.roleOf(threadId);
-      if (found === null || found.role.fallbackModel === "" || this.switched.has(threadId)) return false;
+      if (found === null) return false;
       const { projectId, role } = found;
-      // Without a reported reset, try the first choice again after an hour.
-      this.limited.set(this.limitKey(projectId, role), resetsAtMs ?? Date.now() + 60 * 60 * 1000);
-      this.switched.add(threadId);
-      const fallback = this.fallbackOf(role);
+      if (role.fallbackModel === "" && !role.waitForReset) return false;
+      if (this.switched.get(threadId) === event.requestId || this.store.getQuotaWait(threadId)?.requestId === event.requestId) return true;
+
+      const { providerId } = await this.effects.threadInfo(threadId);
+      const fallback = this.fallbackOf({ ...role, providerId: role.providerId || providerId });
+      const canWait = role.waitForReset && event.errorInfo?.category === "rate-limit" &&
+        (rateLimits === null || rateLimits.kind === "unknown" || rateLimits.kind === "subscription-window");
+      const { resetsAt, hasSharedClaudeLimit } = await this.quotaReset(event, providerId);
+      const fallbackUsed = this.switched.has(threadId) || (role.fallbackModel !== "" &&
+        providerId === fallback.providerId && await this.effects.threadModel(threadId) === fallback.model);
+      const eligibleFallback = role.fallbackModel !== "" && !fallbackUsed &&
+        !(hasSharedClaudeLimit && providerId === fallback.providerId);
+      const canSwitch = eligibleFallback && (providerId === fallback.providerId ||
+        this.store.getBinding(threadId)?.agentId != null || this.currentStage(threadId) !== null);
+      if (!canSwitch) {
+        if (!canWait) return false;
+        const wait: QuotaWait = { threadId, projectId, providerId, requestId: event.requestId,
+          resetsAt, queuedMessageId: null };
+        this.store.saveQuotaWait(wait);
+        try {
+          this.store.saveQuotaWait({ ...wait, queuedMessageId: await this.effects.scheduleQuotaRetry(wait) });
+        } catch (error) {
+          this.effects.log(`Could not queue the retry for ${this.describeThread(threadId)}: ${String(error)}`);
+        }
+        const current = this.currentStage(threadId);
+        if (current !== null) {
+          this.store.saveItem({ ...current.item, status: "running", working: false, waitingNote: `Waiting for usage to reset (retry at ${new Date(resetsAt + 30_000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", timeZoneName: "short" })})`, waitingSince: Date.now() });
+          for (const entry of this.store.listInbox({ status: "open", threadId })) {
+            if (entry.kind === "failed") this.store.saveInbox({ ...entry, status: "answered", resolvedAt: Date.now(), answer: "Waiting for usage to reset." });
+          }
+        }
+        this.effects.changed();
+        return true;
+      }
+
+      // Keep starting this primary's new work on the fallback until its reported limit ends.
+      this.limited.set(this.limitKey(projectId, role), resetsAt);
       const who = this.describeThread(threadId);
-      if (fallback.providerId === role.providerId) {
+      if (fallback.providerId === providerId) {
         // Same provider: the thread keeps its conversation and changes model.
         // The rerun must be a new turn: bb's retry replays the failed request
         // with the model it was first sent on, so it would hit the limit again.
         await this.effects.switchModel(threadId, fallback.model, fallback.reasoningLevel);
+        this.switched.set(threadId, event.requestId);
         await this.effects.send(
           threadId,
           `Your last turn stopped because ${role.model} ran out of usage. This thread now runs on ${fallback.model}. Carry on from where you stopped: if you were answering a message, answer it now.`,
@@ -1561,13 +2440,14 @@ export class FactoryEngine {
         const binding = this.store.getBinding(threadId);
         if (binding?.agentId != null) {
           const next = await this.spawnAgent(binding.projectId, binding.agentId, handover);
-          this.switched.add(next.threadId ?? "");
+          if (next.threadId !== null) this.switched.set(next.threadId, event.requestId);
         } else {
           const current = this.currentStage(threadId);
           if (current === null || CLOSED.has(current.item.status)) return false;
           this.closeEntriesFor(current.item.id);
           const started = await this.runStage(current.item, this.store.getConfig(projectId), handover);
-          this.switched.add(started.threads[current.stageId] ?? "");
+          const next = started.threads[current.stageId];
+          if (next !== undefined) this.switched.set(next, event.requestId);
         }
         this.effects.changed();
       }
@@ -1576,10 +2456,110 @@ export class FactoryEngine {
     });
   }
 
-  onFailed(threadId: string, error: string | null): Promise<void> {
+  private async discardQuotaWait(threadId: string): Promise<void> {
+    const wait = this.store.getQuotaWait(threadId);
+    if (wait === undefined) return;
+    await this.effects.cancelQuotaRetry(wait);
+    this.store.clearQuotaWait(threadId);
+  }
+
+  /** The founder has already changed the local Claude login. Wake only parked Claude work. */
+  wakeClaudeQuotaWaits(projectId: string): Promise<{ resumed: string[]; failed: { threadId: string; reason: string }[] }> {
+    return this.exclusive(async () => {
+      const resumed: string[] = [];
+      const failed: { threadId: string; reason: string }[] = [];
+      for (const key of this.limited.keys()) {
+        if (key.startsWith(`${projectId}|claude-code|`)) this.limited.delete(key);
+      }
+      for (const wait of this.store.listQuotaWaits(projectId)) {
+        if (wait.providerId !== "claude-code") continue;
+        try {
+          const thread = await this.effects.threadInfo(wait.threadId);
+          if (thread.status === "active" || thread.status === "starting" || thread.status === "stopping") continue;
+          const assessment = findAssessmentByThread(wait.threadId);
+          const hasWork = this.roleOf(wait.threadId) !== null || (assessment !== null && !assessment.done);
+          if (thread.archivedAt !== null || thread.deletedAt !== null || thread.status !== "error" || !hasWork) {
+            await this.discardQuotaWait(wait.threadId);
+            continue;
+          }
+          if (await this.effects.hasPendingInteraction(wait.threadId)) continue;
+          await this.effects.wakeQuotaRetry(wait);
+          this.store.clearQuotaWait(wait.threadId);
+          resumed.push(wait.threadId);
+        } catch (error) {
+          failed.push({ threadId: wait.threadId, reason: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      this.effects.changed();
+      return { resumed, failed };
+    });
+  }
+
+  /**
+   * bb cut a factory thread's turn off because its host went away (the
+   * founder's Mac restarting). That is not a failure of the work: once the
+   * host is back, every factory thread it cut off (stage, issue owner or
+   * standing agent) is told to carry on and to restart the background jobs
+   * the restart killed. On 25 Nov 2026 four tickets went to "failed" this way.
+   */
+  /** When each thread was last told to resume, so a run of interruptions sends one note. */
+  private resumedAt = new Map<string, number>();
+
+  onInterrupted(threadId: string): Promise<boolean> {
+    return this.exclusive(async () => {
+      const binding = this.store.getBinding(threadId);
+      if (binding === null) return false;
+      const current = this.currentStage(threadId);
+      if (current !== null && current.item.working) this.store.saveItem({ ...current.item, working: false });
+      // While the founder's internet was down every attempt was cut off and each
+      // sent another resume note: the Mechanic's thread got over a dozen.
+      const last = this.resumedAt.get(threadId) ?? 0;
+      if (Date.now() - last < RESUME_DEDUPE_MS) return true;
+      this.resumedAt.set(threadId, Date.now());
+      this.effects.later(resumeDelayMs(), () => {
+        void this.effects.send(threadId, RESUME_AFTER_RESTART).catch(() => undefined);
+      });
+      this.effects.changed();
+      return true;
+    });
+  }
+
+  /** Retries already spent per thread on dropped connections (lost on restart, which is fine). */
+  private transientRetries = new Map<string, number>();
+
+  /**
+   * A turn that failed because the connection dropped (the founder's internet
+   * went down on 28 Nov 2026 and three stages landed in their inbox as failed) is
+   * retried after a pause instead. Only when every retry has failed does it go
+   * to them. Returns false when it should fail as usual.
+   */
+  onTransientFailure(threadId: string): Promise<boolean> {
     return this.exclusive(async () => {
       const current = this.currentStage(threadId);
-      if (current === null || CLOSED.has(current.item.status)) return;
+      if (current === null || CLOSED.has(current.item.status)) return false;
+      const spent = this.transientRetries.get(threadId) ?? 0;
+      if (spent >= TRANSIENT_RETRY_DELAYS_MS.length) return false;
+      this.transientRetries.set(threadId, spent + 1);
+      this.store.saveItem({ ...current.item, working: false });
+      this.effects.log(`${current.item.key}: turn dropped (connection); retry ${spent + 1} of ${TRANSIENT_RETRY_DELAYS_MS.length} soon`);
+      this.effects.later(transientRetryDelayMs(spent), () => {
+        void this.effects.retry(threadId).catch(() => undefined);
+      });
+      this.effects.changed();
+      return true;
+    });
+  }
+
+  onFailed(threadId: string, error: string | null): Promise<void> {
+    return this.exclusive(async () => {
+      if (this.store.getQuotaWait(threadId) !== undefined) return;
+      const assessment = findAssessmentByThread(threadId);
+      if (assessment !== null) {
+        if (!assessment.done) await this.finishAssessment(assessment, error ?? "The assessor's turn failed.");
+        return;
+      }
+      const current = this.currentStage(threadId);
+      if (current === null || current.item.status === "failed" || CLOSED.has(current.item.status)) return;
       await this.fail(current.item, error ?? "The agent's turn failed.", threadId);
       this.effects.changed();
     });
@@ -1614,6 +2594,7 @@ export class FactoryEngine {
   /** A stage thread was archived or deleted out from under its ticket. */
   onGone(threadId: string): Promise<void> {
     return this.exclusive(async () => {
+      this.store.clearQuotaWait(threadId);
       // A finished ticket stays under Done until its workspace is archived:
       // when its last thread is gone, it leaves the board.
       const binding = this.store.getBinding(threadId);
@@ -1630,15 +2611,7 @@ export class FactoryEngine {
       const threads = { ...item.threads };
       delete threads[stageId];
       this.closeEntriesFor(item.id);
-      const saved = this.store.saveItem({ ...item, status: "failed", threads });
-      this.openEntry({
-        item: saved,
-        threadId,
-        kind: "failed",
-        from: `${stageId} · ${item.key}`,
-        question: `The ${stageId} thread for ${item.key} was archived or deleted.`,
-        context: "Retry starts the stage again in a new thread.",
-      });
+      await this.fail({ ...item, threads }, "The stage thread was archived or deleted.", null);
       this.effects.changed();
     });
   }
@@ -1671,11 +2644,65 @@ export class FactoryEngine {
       const agent = this.requireAgentConfig(projectId, agentId);
       await this.effects.send(
         state.threadId,
-        `You are about to be replaced by a fresh thread with an empty context. Bring ${agent.memoryPath} fully up to date now: current goals, open threads of work, decisions and their reasons, and what you would tell your successor first. Commit it if the project commits such files. Then end your turn.`,
+        [
+          `You are about to be replaced by a fresh thread with an empty context. Bring ${agent.memoryPath} fully up to date now: current goals, open threads of work, decisions and their reasons, and what you would tell your successor first. Commit it if the project commits such files. Then end your turn.`,
+          await this.memoryLengthNote(projectId, agent.memoryPath),
+        ].filter((part) => part !== "").join("\n\n"),
       );
       const saved = this.store.saveAgent({ ...state, rotating: true });
       this.effects.changed();
       return saved;
+    });
+  }
+
+  /** Register a handoff chat on the configured provider without sending a turn to the old chat. */
+  adoptAgent(projectId: string, agentId: string, threadId: string): Promise<{ state: AgentState; previousThreadId: string | null; memoryPath: string }> {
+    return this.exclusive(async () => {
+      const agent = this.requireAgentConfig(projectId, agentId);
+      const state = this.store.getAgent(projectId, agentId);
+      const previousThreadId = state.threadId;
+      if (previousThreadId === null) throw new FactoryError(`${agent.label} has no previous thread to take over from.`);
+      if (previousThreadId === threadId) return { state, previousThreadId: null, memoryPath: agent.memoryPath };
+      // A rotated-out chat keeps its old registration. It may return to the same
+      // role (the Mechanic, 2 Dec 2026), but never take over as anything else.
+      const registered = this.store.getBinding(threadId);
+      if (registered !== null && (registered.agentId !== agentId || registered.projectId !== projectId || registered.itemId !== null)) {
+        throw new FactoryError("This chat is already registered with the Factory.");
+      }
+      const [previous, next] = await Promise.all([
+        this.effects.threadInfo(previousThreadId),
+        this.effects.threadInfo(threadId),
+      ]);
+      const providerId = this.store.getConfig(projectId).roles[agent.role]?.providerId;
+      if (!providerId || next.providerId !== providerId || next.providerId === previous.providerId) {
+        throw new FactoryError(`Open the handoff chat on ${agent.label}'s newly configured provider first.`);
+      }
+      if (next.projectId !== projectId || next.environmentId === null || next.environmentId !== previous.environmentId ||
+          next.archivedAt !== null || next.deletedAt !== null) {
+        throw new FactoryError("The handoff chat must be open in the previous agent's workspace.");
+      }
+      const wait = this.store.getQuotaWait(previousThreadId);
+      const queuedRetry = wait?.queuedMessageId ? 1 : 0;
+      if ((previous.status !== "error" && previous.status !== "idle") || previous.queuedMessageCount > queuedRetry ||
+          previous.activeBackgroundAgentCount > 0 || await this.effects.hasPendingInteraction(previousThreadId)) {
+        throw new FactoryError("The previous chat still has running work, queued messages or an approval to resolve.");
+      }
+      await this.effects.setAgentBinding(threadId, projectId, agentId);
+      let adopted: AgentState;
+      try {
+        await this.discardQuotaWait(previousThreadId);
+        adopted = this.store.adoptAgent({ threadId, itemId: null, stage: null, agentId, projectId }, previousThreadId);
+      } catch (error) {
+        await this.effects.clearAgentBinding(threadId);
+        throw error;
+      }
+      await this.effects.clearAgentBinding(previousThreadId).catch((error: unknown) =>
+        this.effects.log(`Could not clear the previous agent's chat metadata: ${String(error)}`));
+      this.effects.titleThread(previousThreadId, `${agent.label} (previous)`);
+      this.effects.titleThread(threadId, agent.label);
+      this.effects.unpin(previousThreadId);
+      this.effects.changed();
+      return { state: adopted, previousThreadId, memoryPath: agent.memoryPath };
     });
   }
 
@@ -1694,7 +2721,104 @@ export class FactoryEngine {
   }
 
   /** Called when any agent thread goes idle; finishes a pending rotation. */
+  /**
+   * Blinded assessment for a builder or reviewer: bb refuses
+   * judges a builder starts from its own session, and a builder must never
+   * judge its own packets. The factory copies the brief and unjudged packets
+   * to a folder of their own and starts one fresh assessor thread there.
+   */
+  assess(projectId: string, requesterThreadId: string | null, packetsDir: string): Promise<string> {
+    return this.exclusive(async () => {
+      const config = this.store.getConfig(projectId);
+      const configured = config.roles.assessor ?? config.roles["code-review"];
+      if (configured === undefined) throw new FactoryError("No assessor or code-review role is configured.");
+      const workRoot = (await this.effects.projectRoot?.(projectId)) ?? null;
+      if (workRoot === null) throw new FactoryError("The project's main checkout could not be found.");
+      const assessment = prepareAssessment({ id: newId("asm"), projectId, source: packetsDir, requesterThreadId, workRoot });
+      const { threadId } = await this.effects.spawn({
+        projectId,
+        target: { type: "main-checkout" },
+        title: "Assessor",
+        prompt: assessorPrompt(assessment),
+        role: this.available(projectId, configured),
+        binding: { kind: "assessor", projectId },
+        pinned: false,
+      });
+      saveAssessment({ ...assessment, threadId });
+      this.effects.log(`assessor ${threadId} started on ${assessment.packets.length} packet(s) from ${assessment.source}`);
+      return `An independent assessor (thread ${threadId}) is judging ${assessment.packets.length} packet(s): ${assessment.packets.join(", ")}. Its verdicts are copied into ${assessment.source}/verdicts/ when it finishes, and you get a message here. Do not open its folder or its thread.`;
+    });
+  }
+
+  private async recoverAssessment(assessment: Assessment, event: PluginTurnFailedEvent): Promise<void> {
+    const { threadId, requestId } = event;
+    const parked = this.store.getQuotaWait(threadId);
+    if (parked?.requestId === requestId || assessment.quotaRetryRequestId === requestId) return;
+    const category = event.errorInfo?.category;
+    if (category !== "rate-limit") {
+      await this.finishAssessment(assessment, category === "billing" ? "The provider reported a billing error." : "The provider usage budget was exhausted.");
+      return;
+    }
+
+    const { providerId } = await this.effects.threadInfo(threadId);
+    const { resetsAt, reportedReset } = await this.quotaReset(event, providerId);
+    const reason = reportedReset === null
+      ? "The provider reached its usage limit without reporting a reset time."
+      : `The provider reached its usage limit and reports a reset at ${resetTime(reportedReset)}.`;
+    if (assessment.quotaRetryRequestId !== undefined || event.attemptNumber > 1) {
+      await this.finishAssessment(assessment, `${reason} The assessment has used its one automatic retry.`);
+      return;
+    }
+
+    const wait: QuotaWait = { threadId, projectId: assessment.projectId, providerId, requestId, resetsAt, queuedMessageId: null };
+    this.store.saveQuotaWait(wait);
+    try {
+      this.store.saveQuotaWait({ ...wait, queuedMessageId: await this.effects.scheduleQuotaRetry(wait) });
+    } catch (error) {
+      this.store.clearQuotaWait(threadId);
+      this.effects.log(`Could not queue assessor ${threadId}: ${messageOf(error)}`);
+      await this.finishAssessment(assessment, `${reason} BB could not schedule the retry.`);
+      return;
+    }
+    saveAssessment({ ...assessment, quotaRetryRequestId: requestId });
+    await this.reportAssessment(assessment, `The independent assessor paused. ${reason} BB scheduled one retry for ${resetTime(resetsAt + 30_000)}. Wait for its result before asking for these packets again.`);
+    this.effects.changed();
+  }
+
+  private async reportAssessment(assessment: Assessment, report: string): Promise<void> {
+    if (assessment.requesterThreadId === null) return;
+    const reset = this.store.getQuotaWait(assessment.requesterThreadId)?.resetsAt;
+    await this.effects.send(
+      assessment.requesterThreadId,
+      `${report}
+
+Assessment ${assessment.threadId} for ${assessment.source}.`,
+      undefined, [], reset == null ? undefined : reset + 60_000,
+    ).catch((error) => this.effects.log(`Could not report assessor ${assessment.threadId}: ${messageOf(error)}`));
+  }
+
+  private async finishAssessment(assessment: Assessment, error?: string): Promise<void> {
+    const { copied, missing } = collectVerdicts(assessment);
+    saveAssessment({ ...assessment, done: true });
+    const heading = error === undefined ? "The independent assessor finished." : `The independent assessor stopped. ${error}`;
+    const outstanding = missing.length ? ` Missing verdicts for ${missing.join(", ")}. Ask again with bb solo-factor assess if you still need them.` : "";
+    await this.reportAssessment(assessment, `${heading} ${copied.length} verdict(s) copied into ${assessment.source}/verdicts/.${outstanding}`);
+    if (assessment.threadId !== null) await this.effects.archiveThread(assessment.threadId);
+  }
+
+  /** A parked assessor owns its isolated packets until the retry finishes. */
+  onAssessorIdle(threadId: string): Promise<boolean> {
+    return this.exclusive(async () => {
+      const assessment = findAssessmentByThread(threadId);
+      if (assessment === null) return false;
+      if (!assessment.done && this.store.getQuotaWait(threadId) === undefined) await this.finishAssessment(assessment);
+      return true;
+    });
+  }
+
   onAgentIdle(threadId: string): Promise<void> {
+    // A turn that finished means the connection is back: its retry budget refills.
+    this.transientRetries.delete(threadId);
     return this.exclusive(async () => {
       const binding = this.store.getBinding(threadId);
       if (binding === null || binding.agentId === null) return;
@@ -1709,6 +2833,21 @@ export class FactoryEngine {
     });
   }
 
+  /**
+   * A line asking a standing agent to trim its memory once it passes
+   * MEMORY_LINE_LIMIT lines; "" otherwise. The Architect's reached 342 lines
+   * before a retro caught it: a memory that long is read in full
+   * by every new thread and buries what matters.
+   */
+  private async memoryLengthNote(projectId: string, memoryPath: string): Promise<string> {
+    if (this.effects.fileLines === undefined) return "";
+    const root = memoryPath.startsWith("/") ? "" : ((await this.effects.projectRoot?.(projectId).catch(() => null)) ?? null);
+    if (root === null) return "";
+    const lines = await this.effects.fileLines(root === "" ? memoryPath : `${root}/${memoryPath}`).catch(() => null);
+    if (lines === null || lines <= MEMORY_LINE_LIMIT) return "";
+    return `${memoryPath} is ${lines} lines, past the ${MEMORY_LINE_LIMIT}-line limit. Trim it below ${MEMORY_LINE_LIMIT} now: keep current goals, open work and live decisions with their reasons; drop history that the repository, tickets or plans already hold.`;
+  }
+
   private async spawnAgent(projectId: string, agentId: string, preface: string): Promise<AgentState> {
     const config = this.store.getConfig(projectId);
     const agent = this.requireAgentConfig(projectId, agentId);
@@ -1719,7 +2858,8 @@ export class FactoryEngine {
       preface,
       `You are the ${agent.label} for this project: a standing role, not a one-off task. Use the \`${agent.skill}\` skill now; it is your charter.`,
       `Your rolling memory is ${agent.memoryPath}. Read it first if it exists; create it if it does not. Keep it current as you work: it is the only thing that survives when this thread is replaced.`,
-      `Ask the founder only with factory_ask_founder, never with your own interactive question or approval prompt: that blocks this thread and every message sent to you until they answer (the Architect's queue held sixteen messages behind one such question on 23 November 2026).`,
+      await this.memoryLengthNote(projectId, agent.memoryPath),
+      `Ask the founder only with factory_ask_founder, never with your own interactive question or approval prompt: that blocks this thread and every message sent to you until they answer (the Architect's queue held sixteen messages behind one such question on 23 November 2026). Never ask them a question in a chat reply either: with many threads open they lose them (30 November 2026).`,
       `You run in the project's main checkout, which every standing agent shares and reads its instructions from. Never switch its branch, commit on it, or leave it dirty. Make any change in your own git worktree (\`git worktree add <path> -b <branch> origin/main\`), and remove the worktree once the change has merged.`,
       `Then say in a few lines what you understand the current state to be, and wait.`,
     ]
@@ -1732,7 +2872,7 @@ export class FactoryEngine {
       prompt,
       role,
       binding: { kind: "agent", agentId, projectId },
-      // Standing agents live on the Agents page, not pinned in the thread list (founder, 23 Nov 2026).
+      // Standing agents live on the Agents page, not pinned in the thread list (founder).
       pinned: false,
     });
     this.store.bindThread({ threadId, itemId: null, stage: null, agentId, projectId });
@@ -1776,7 +2916,7 @@ export class FactoryEngine {
         throw new FactoryError("That is this thread. Pick another recipient.");
       }
       // A side thread has no factory address, so it signs with its thread id;
-      // the agent answers it by sending to that id (founder, 24 Nov 2026).
+      // the agent answers it by sending to that id (founder).
       const sender =
         fromThreadId === null
           ? "the founder"
@@ -1809,7 +2949,7 @@ export class FactoryEngine {
           status: "running",
           stageIndex: index,
           consult: null,
-          nudged: false,
+          nudged: false, stallOwnerSent: false, waitingNote: null, waitingSince: null, background: null, pr: null, resumePending: false,
           reworked: true,
           founderCheck: owned.founderCheck === null ? null : { ...owned.founderCheck, approved: false },
         });
@@ -1819,8 +2959,13 @@ export class FactoryEngine {
       // The owner answering is what puts a waiting stage back to work.
       const waiting = this.currentStage(target.threadId);
       if (waiting !== null && WITH_OWNER.has(waiting.item.status)) {
-        this.store.saveItem({ ...waiting.item, status: "running", consult: null, nudged: false });
+        this.store.saveItem({ ...waiting.item, status: "running", consult: null, nudged: false, stallOwnerSent: false, waitingNote: null, waitingSince: null });
         this.effects.changed();
+      }
+      // A message alone may be a question, so it never moves a ticket that is
+      // past this stage; say how to, since one ticket's owner thought it had.
+      if (owned !== null && stageId !== null && index !== -1 && index < owned.stageIndex && config.stages[stageId]?.review !== true && !CLOSED.has(owned.status)) {
+        return `Delivered to ${target.label}. ${owned.key} stays in its current stage. If you are sending work back, also run: bb solo-factor return ${owned.key} --stage ${stageId}`;
       }
       return `Delivered to ${target.label}.`;
     });
@@ -1857,6 +3002,23 @@ export class FactoryEngine {
     return { threadId, label: `${item.key} ${stageId}` };
   }
 
+  /**
+   * The name a ticket's Activity shows for a caller: a standing agent's label,
+   * "Issue owner" or a stage's label, with the ticket key when the caller
+   * works on another ticket. A thread outside the factory is "Agent".
+   */
+  actorName(threadId: string | null | undefined, ticketKey?: string): string {
+    if (threadId === null || threadId === undefined) return "Founder";
+    const binding = this.store.getBinding(threadId);
+    if (binding === null) return "Agent";
+    const config = this.store.getConfig(binding.projectId);
+    if (binding.agentId !== null) return config.agents[binding.agentId]?.label ?? binding.agentId;
+    const item = binding.itemId === null ? null : this.store.getItem(binding.itemId);
+    const owner = item !== null && this.ownerThread(item) === threadId && config.stages[binding.stage ?? ""]?.review !== false;
+    const name = owner ? "Issue owner" : (config.stages[binding.stage ?? ""]?.label ?? binding.stage ?? "Stage");
+    return item === null || item.key.toUpperCase() === ticketKey?.toUpperCase() ? name : `${name} (${item.key})`;
+  }
+
   describeThread(threadId: string): string {
     const binding = this.store.getBinding(threadId);
     if (binding === null) return "a thread outside the factory";
@@ -1873,16 +3035,32 @@ export class FactoryEngine {
   // ---------------------------------------------------------------- helpers
 
   private async fail(item: Item, reason: string, threadId: string | null): Promise<Item> {
-    const saved = this.store.saveItem({ ...item, status: "failed" });
-    const stageId = currentStageId(this.store, item) ?? "stage";
-    this.openEntry({
-      item: saved,
-      threadId: threadId ?? item.threads[stageId] ?? "",
-      kind: "failed",
-      from: `${stageId} · ${item.key}`,
-      question: `${item.key} failed during ${stageId}.`,
-      context: reason.slice(0, 2000),
+    const saved = this.store.saveItem({
+      ...item, status: "failed", working: false, waitingNote: null, waitingSince: null,
     });
+    const stageId = currentStageId(this.store, item) ?? "stage";
+    const title = this.store.getConfig(item.projectId).stages[stageId]?.label ?? stageId;
+    const recovery = threadId === null
+      ? `Use bb solo-factor restart ${item.key} once the cause is resolved.`
+      : `Inspect thread ${threadId}. Use bb thread retry ${threadId} when the same turn can safely resume, or bb solo-factor restart ${item.key} if the session is gone.`;
+    const report = `${title} stopped for ${item.key} (${item.title}).
+
+${reason.slice(0, 2000)}
+
+${recovery}`;
+    try {
+      const existing = this.store.getAgent(item.projectId, "architect").threadId;
+      if (existing === null) {
+        await this.spawnAgent(item.projectId, "architect", report);
+      } else {
+        const reset = this.store.getQuotaWait(existing)?.resetsAt;
+        // Let BB dispatch the Architect's interrupted turn before this report.
+        await this.effects.send(existing, report, threadId ?? undefined, [], reset == null ? undefined : reset + 60_000);
+      }
+    } catch (error) {
+      this.effects.log(`Could not deliver a stage failure to the Architect: ${messageOf(error)}
+${report}`);
+    }
     return saved;
   }
 
@@ -1923,7 +3101,7 @@ export class FactoryEngine {
    * founder stay open unless the ticket itself is ending: a stage reporting
    * (or stalling) is not their answer. One owner asked "fix first or ship
    * now?" and a builder's report 41 seconds later dismissed it unseen
-   * (25 Nov 2026).
+   *.
    */
   private closeEntriesFor(itemId: string, options: { all?: boolean } = {}): void {
     const item = this.store.getItem(itemId);
@@ -1947,7 +3125,7 @@ export class FactoryEngine {
     // A stage that was waiting on the owner still is: the owner now has the
     // founder's answer and has to pass it on.
     if (item.consult !== null) this.store.saveItem({ ...item, status: "with-owner", consult: { ...item.consult, nudged: false } });
-    else this.store.saveItem({ ...item, status: "running", nudged: false });
+    else this.store.saveItem({ ...item, status: "running", nudged: false, stallOwnerSent: false, waitingNote: null, waitingSince: null });
   }
 
   /** The stage that wrote the work now held for the founder: the last one that is not a review. */
@@ -2025,7 +3203,7 @@ export class FactoryEngine {
       const owned = this.ownedBy(threadId);
       // A standing agent does many things at once: their message there may be
       // about something else, so it closes nothing. They answer a question
-      // with its Reply button, or the agent closes it (founder, 24 Nov 2026).
+      // with its Reply button, or the agent closes it (founder).
       if (this.store.getBinding(threadId)?.agentId != null) return;
       let changed = false;
       for (const entry of this.store.listInbox({ status: "open", threadId })) {
@@ -2134,11 +3312,15 @@ export function ownerProtocol(item: Item): string {
 }
 
 /** Appended to every stage prompt: how a worker reports back. */
-export function stageProtocol(item: Item, stageLabel: string, review: boolean, owner = false): string {
+export function stageProtocol(item: Item, stageLabel: string, review: boolean, owner = false, last = false): string {
   const lines = [
     `---`,
     `You are the "${stageLabel}" stage for ${item.key} in the software factory (lane "${item.lane}"). No one is watching this thread, so report through the factory tools:`,
-    `- When this stage is completely finished, call factory_stage_done with outcome "complete" and a handoff summary the next stage can act on without reading this thread.`,
+    // The last stage of a pipeline has nothing after it to merge its work: one ticket's
+    // Fix stage reported "ready for the Ship stage" and finished unmerged.
+    last
+      ? `- This is the last stage: nothing runs after it, so the work must be merged before you report. Call factory_stage_done with outcome "complete" only once it is merged, and name the pull request (for example "PR #1234") in the summary.`
+      : `- When this stage is completely finished, call factory_stage_done with outcome "complete" and a handoff summary the next stage can act on without reading this thread.`,
     review
       ? `- If the author must change something you cannot land yourself, call factory_stage_done with outcome "changes_requested" and the findings. They go to the author's thread.`
       : `- If a reviewer sends findings to this thread later, address them and call factory_stage_done again.`,
@@ -2151,7 +3333,10 @@ export function stageProtocol(item: Item, stageLabel: string, review: boolean, o
       : `- If a question, a blocker or a problem with the plan needs someone who holds the plan, call factory_ask_owner with the full handoff. It goes to this ticket's issue owner, the agent that reviewed its plan; its answer arrives here as a message, and you may go back and forth as often as needed.`,
     `- If you cannot proceed for any other reason, call factory_stage_done with outcome "blocked" and say why.`,
     `- To talk to another agent, call factory_message.`,
-    `Do not start the next stage yourself and do not launch your own reviewer: the factory does both.`,
+    // one ticket's fix stage typed /ship, Claude Code's founder-only built-in, and stalled five hours.
+    `- The project's skills named here (ship, review-code, execute-plan and the rest) are files: .agents/skills/<name>/SKILL.md in your workspace. If loading one by name fails, read that file and follow it. Never type a slash command such as /ship or /review: those are the founder's own commands and refuse to run for you.`,
+    `- For a long command (a live QA run, a deploy, waiting on CI), call factory_background with the command instead of running it in the background yourself: a job you start yourself stops when your turn ends, and nothing wakes you. The factory runs it in a terminal that keeps going and messages you when it exits. Short commands, run in the foreground as usual.`,
+    last ? `Do not launch your own reviewer.` : `Do not start the next stage yourself and do not launch your own reviewer: the factory does both.`,
     `Nobody reads this thread while it runs, so after reporting, end your turn with one line and nothing more: what you did, how many changes you made, and where it went. For example "Plan reviewed, 3 changes, sent to a tier 2 builder." Put everything the next stage needs in the factory_stage_done summary, not in chat. This replaces any longer closing format your project's instructions ask for.`,
   ].filter((line) => line !== "");
   return owner && review ? `${lines.join("\n")}\n\n${ownerProtocol(item)}` : lines.join("\n");

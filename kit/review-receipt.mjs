@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Review completion is an artifact, not a chat verdict. A code review ends by
-// appending one machine-readable line to the plan (or, for a small bug, to its
-// ticket), bound to the exact commit it reviewed:
+// appending one machine-readable line to the plan (for a small bug, to
+// review.md in its ticket folder), bound to the exact commit it reviewed:
 //
 //   <!-- factory-review:v1 {"stage":"code_review","head":"<40-char sha>","disposition":"complete","agent":"…","recorded_at":"2026-01-31T12:00:00Z"} -->
 //
@@ -12,7 +12,7 @@
 //   node scripts/factory/review-receipt.mjs --plan <path> --mode record --head <sha>
 //   node scripts/factory/review-receipt.mjs --plan <path> --mode closeout --head <sha>
 //   node scripts/factory/review-receipt.mjs --plan <path> --mode ship --head <sha>
-//   …or --ticket <KEY> instead of --plan, for a small bug reviewed on request.
+//   For a small bug reviewed on request, --plan is review.md in its ticket folder.
 //
 // record    the reviewer's check: the latest code_review receipt is well formed,
 //           sits under a complete review section, and names exactly --head.
@@ -28,8 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { loadConfig, plansDir, repoRoot } from './config.mjs';
-import { issueComments, resolveKey } from './linear.mjs';
+import { loadConfig, repoRoot, ticketsDir } from './config.mjs';
 
 export const RECEIPT_TAG = 'factory-review:v1';
 const MODES = new Set(['record', 'closeout', 'ship']);
@@ -144,33 +143,25 @@ export function evaluate({ content, mode, head, isAncestor, commitExists, planOn
 }
 
 function parseArgs(argv) {
-  const options = { plan: null, ticket: null, mode: null, head: null };
+  const options = { plan: null, mode: null, head: null };
   for (let index = 0; index < argv.length; index += 2) {
     const key = argv[index]?.replace(/^--/, '');
     if (!(key in options)) fail(`Unknown option: ${argv[index]}`);
     if (!argv[index + 1] || argv[index + 1].startsWith('--')) fail(`Missing value for ${argv[index]}`);
     options[key] = argv[index + 1];
   }
-  if (Boolean(options.plan) === Boolean(options.ticket)) fail('Pass exactly one of --plan <path> or --ticket <KEY>');
+  if (!options.plan) fail('Pass --plan <path>: the plan, or for a small bug reviewed on request, review.md in its ticket folder');
   if (!MODES.has(options.mode)) fail(`--mode must be one of: ${[...MODES].join(', ')}`);
   if (!SHA.test(options.head ?? '')) fail('--head must be a full lowercase 40-character commit SHA');
   return options;
 }
 
-async function main() {
+function main() {
   const options = parseArgs(process.argv.slice(2));
   const root = repoRoot();
-  let content;
-  if (options.ticket) {
-    const config = loadConfig(root);
-    if (config.tracker.kind !== 'linear') fail('--ticket needs tracker.kind "linear" in factory.config.json; otherwise record the review in a plan file.');
-    // Oldest first, so "the latest receipt wins" matches a plan's ordering.
-    content = (await issueComments(options.ticket, { key: resolveKey(config) })).join('\n\n');
-  } else {
-    const planPath = path.resolve(options.plan);
-    if (!fs.existsSync(planPath)) fail(`Plan document not found: ${planPath}`);
-    content = fs.readFileSync(planPath, 'utf8');
-  }
+  const planPath = path.resolve(options.plan);
+  if (!fs.existsSync(planPath)) fail(`Review record not found: ${planPath}`);
+  const content = fs.readFileSync(planPath, 'utf8');
   const run = (args) => {
     try {
       execFileSync('git', ['-C', root, ...args], { stdio: 'ignore' });
@@ -184,8 +175,14 @@ async function main() {
     commitExists: (sha) => run(['cat-file', '-e', `${sha}^{commit}`]),
     isAncestor: (older, newer) => run(['merge-base', '--is-ancestor', older, newer]),
     planOnly: (older, newer) => {
-      const dir = path.relative(root, plansDir(root, loadConfig(root)));
-      if (dir.startsWith('..') || path.isAbsolute(dir)) return false; // Plans live outside this repository.
+      // Only matters when the planning files live inside this repository.
+      let dir;
+      try {
+        dir = path.relative(root, ticketsDir(root, loadConfig(root)));
+      } catch {
+        return false;
+      }
+      if (dir.startsWith('..') || path.isAbsolute(dir)) return false;
       try {
         const changed = execFileSync('git', ['-C', root, 'diff', '--name-only', `${older}..${newer}`], { encoding: 'utf8' }).split('\n').filter(Boolean);
         return changed.length > 0 && changed.every((file) => file.startsWith(`${dir}/`));
@@ -198,7 +195,7 @@ async function main() {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    await main();
+    main();
   } catch (error) {
     console.error(`ERROR: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);

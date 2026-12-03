@@ -1,41 +1,56 @@
 // `bb solo-factor …` — the same operations the Factory page and the agent tools
 // use, for agents and scripts. Argument parsing is deliberately small: flags
 // are `--name value`, everything else is positional.
+import { readFileSync } from "node:fs";
 import type { FactoryEngine } from "./engine.js";
 import { FactoryError } from "./engine.js";
 import type { Attachment } from "./model.js";
 import type { FactoryStore } from "./store.js";
+import { runTicketCommand, TICKET_USAGE } from "./ticketCli.js";
+import type { TicketHub } from "./ticketHub.js";
+import { TicketError } from "./ticketStore.js";
 
 export const CLI_COMMANDS = [
   { name: "status", summary: "Show lanes, tickets and the inbox", usage: "bb solo-factor status [--project <id>] [--json]" },
-  { name: "enqueue", summary: "Add a ticket to a lane", usage: "bb solo-factor enqueue <key> <title…> [--lane <name>] [--pipeline <name>] [--tier 1|2|3] [--builder ui|fullstack] [--brief <text>]" },
+  { name: "enqueue", summary: "Add a ticket to a lane", usage: "bb solo-factor enqueue <key> <title…> [--lane <name>] [--pipeline <name>] [--tier 1|2|3] [--builder ui|fullstack] [--brief <text>] [--alone]" },
   { name: "lanes", summary: "Queue many tickets at once from JSON", usage: "bb solo-factor lanes '<json>'   # {\"lanes\":[{\"name\":\"A\",\"items\":[{\"key\":\"APP-1\",\"title\":\"…\",\"pipeline\":\"planned\",\"brief\":\"…\"}]}]}" },
   { name: "sync", summary: "Make the lanes match a schedule: queue new tickets, move changed ones, drop unstarted ones no longer listed. Never reorders a lane or stops started work", usage: "bb solo-factor sync '<json>'   # same JSON as lanes; list every ticket that belongs in the factory" },
   { name: "move", summary: "Move a ticket to a lane and slot", usage: "bb solo-factor move <key> --lane <name> [--position <n>]" },
   { name: "advance", summary: "Send a ticket on to its next stage", usage: "bb solo-factor advance <key> [--summary <text>]" },
   { name: "cancel", summary: "Take a ticket out of the factory", usage: "bb solo-factor cancel <key>" },
+  { name: "return", summary: "Move a ticket back to an earlier stage's existing thread, starting nothing; its review runs again after", usage: "bb solo-factor return <KEY> --stage <stage>" },
   { name: "rereview", summary: "Send a ticket back to its last review, in a fresh thread, because its work changed after review", usage: "bb solo-factor rereview <key>" },
   { name: "archive", summary: "Archive a merged ticket's workspace and take it off the board (the Done card's Archive button)", usage: "bb solo-factor archive <key>" },
   { name: "done", summary: "Report this thread's stage (same as factory_stage_done)", usage: "bb solo-factor done --outcome complete|changes_requested|blocked --summary <text> [--founder-check <text> [--screenshot <path>]...] [--before <text> --after <text> --why <text>] [--no-founder-check <reason>] [--rereview]" },
-  { name: "reopen-check", summary: "Put a ticket that left with an unapproved founder check back at the gate, its check in the inbox", usage: "bb solo-factor reopen-check <KEY> [--approved]" },
+  { name: "reopen-check", summary: "Put a ticket back at the founder gate with its check in the inbox; --void withdraws an approval that no longer counts", usage: "bb solo-factor reopen-check <KEY> [--approved | --void]" },
   { name: "check-images", summary: "Put the side-by-side before/after image on a check waiting for the founder (same as factory_check_images)", usage: "bb solo-factor check-images --before-after <path> [--screenshot <path>]… [--key <KEY>]" },
   { name: "ask", summary: "Ask the founder (same as factory_ask_founder)", usage: "bb solo-factor ask <question…> [--context <text>] [--option <text>]… [--recommend <text>] [--todo|--testing] [--account <text>] [--step <text>]…" },
   { name: "ask-owner", summary: "Send something back to this ticket's issue owner (same as factory_ask_owner)", usage: "bb solo-factor ask-owner <handoff…>" },
   { name: "follow-up", summary: "Issue owner: continue a shipped ticket under a new one, in the same workspace (same as factory_follow_up)", usage: "bb solo-factor follow-up <key> <title…> --handoff <text>" },
   { name: "retitle", summary: "Title every ticket thread with its role and name each workspace for its ticket", usage: "bb solo-factor retitle [--project <id>]" },
+  { name: "check-waits", summary: "Nudge stages whose declared wait has run long past its stated length", usage: "bb solo-factor check-waits [--project <id>]" },
+  { name: "tracker-sync", summary: "Ask the tracker about open tickets now; close those cancelled or done there", usage: "bb solo-factor tracker-sync [--project <id>]" },
+  { name: "wait", summary: "Stage thread: mark the stage as waiting on another agent (same as factory_wait)", usage: "bb solo-factor wait <what you are waiting for…>" },
   { name: "note", summary: "Issue owner: replace the ticket note (same as factory_ticket_note)", usage: "bb solo-factor note <text…>" },
   { name: "message", summary: "Message an agent or a ticket's thread", usage: "bb solo-factor message <agent|KEY|KEY:stage> <text…>" },
   { name: "close", summary: "Standing agent: close one of your own inbox questions once it is settled (same as factory_close_ask)", usage: "bb solo-factor close <entry-id>" },
   { name: "inbox", summary: "List open founder decisions", usage: "bb solo-factor inbox [--json]" },
-  { name: "approve", summary: "Approve a ticket the founder has tried, so it ships", usage: "bb solo-factor approve <entry-id>" },
+  { name: "background", summary: "Stage thread: run a long command in a factory terminal that outlives your turn; you get a message when it exits (same as factory_background)", usage: "bb solo-factor background <command…> [--minutes N]" },
+  { name: "assess", summary: "Get independent, blinded verdicts on a packets folder (README.md brief + packets); the factory runs the assessor, never the asker", usage: "bb solo-factor assess <packets-dir>" },
+  { name: "restart", summary: "Start a ticket's current stage (or, with --stage, an earlier one) again in a fresh thread, with an optional handoff; --owner replaces its issue owner instead", usage: "bb solo-factor restart <KEY> [--owner | --stage <stage> [--handoff <text> | --handoff-file <path>]]" },
+  { name: "retry", summary: "Retry a failed stage from its inbox entry (the inbox's Retry button)", usage: "bb solo-factor retry <entry-id>" },
+  { name: "approve", summary: "Approve a ticket the founder has tried, so it ships", usage: "bb solo-factor approve <entry-id> [--untested]" },
   { name: "retag", summary: "Correct an inbox entry's kind", usage: "bb solo-factor retag <entry-id> question|test|todo" },
   { name: "answer", summary: "Answer an inbox entry", usage: "bb solo-factor answer <entry-id> <text…>" },
-  { name: "agent", summary: "Start or rotate a standing agent", usage: "bb solo-factor agent start|rotate <agent-id> [--project <id>]" },
+  { name: "agent", summary: "Start, rotate, or take over as a standing agent", usage: "bb solo-factor agent start|rotate|adopt <agent-id> [--project <id>]" },
   { name: "prompt", summary: "Send a standing agent a prompt, starting it if needed (for automations)", usage: "bb solo-factor prompt <agent-id> <text…> [--project <id>]" },
-  { name: "role", summary: "Set which model plays a role", usage: "bb solo-factor role <role> [--provider <id>] [--model <id>] [--reasoning <level>] [--permission accept-edits|auto|full] [--fallback-provider <id>] [--fallback-model <id>] [--fallback-reasoning <level>] [--project <id>]" },
+  { name: "quota", summary: "Inspect quota waits or wake Claude work after a manual account switch", usage: "bb solo-factor quota status|wake-claude [--project <id>] [--json]" },
+  { name: "role", summary: "Set which model plays a role", usage: "bb solo-factor role <role> [--provider <id>] [--model <id>] [--reasoning <level>] [--permission accept-edits|auto|full] [--fallback-provider <id>] [--fallback-model <id>] [--fallback-reasoning <level>] [--when-exhausted ask|wait] [--project <id>]" },
+  { name: "config", summary: "Print the factory configuration", usage: "bb solo-factor config [--check-verify-command <cmd>] [--project <id>]" },
+  { name: "ticket", summary: "The project's tickets: file, read, change, order and note them (the files in its tickets folder)", usage: "bb solo-factor ticket new|show|list|set|block|unblock|rank|note|import …   # bb solo-factor ticket help" },
+  { name: "tickets-config", summary: "Set where the project's tickets live and how they are committed", usage: "bb solo-factor tickets-config [--path <tickets folder>] [--sync-command <cmd>] [--prefix <KEY prefix>] [--project <id>]" },
   { name: "tier", summary: "Record a ticket's implementer tier and builder from its plan", usage: "bb solo-factor tier <key> [--tier 1|2|3] [--builder ui|fullstack]" },
   { name: "stage", summary: "Set a stage's prompt (which skill it uses) or role", usage: "bb solo-factor stage <stage> [--prompt <text>] [--role <role>] [--project <id>]   # prompt takes {key} {title} {brief} {previous} {lane}" },
-  { name: "config", summary: "Print the factory configuration", usage: "bb solo-factor config [--project <id>]" },
 ];
 
 interface Parsed {
@@ -43,7 +58,7 @@ interface Parsed {
   flags: Map<string, string[]>;
 }
 
-const BOOLEAN_FLAGS = new Set(["json", "rereview", "help", "testing", "todo", "approved"]);
+const BOOLEAN_FLAGS = new Set(["json", "rereview", "help", "testing", "todo", "approved", "top", "bottom", "dry-run", "all", "untested", "void", "alone", "owner"]);
 
 function parse(argv: string[]): Parsed {
   const positionals: string[] = [];
@@ -86,6 +101,7 @@ export async function runCli(
   store: FactoryStore,
   engine: FactoryEngine,
   storeScreenshot?: (projectId: string, path: string) => Promise<Attachment>,
+  tickets?: TicketHub,
 ): Promise<CliResult> {
   const usage = ["Usage:", ...CLI_COMMANDS.map((command) => `  ${command.usage}`)].join("\n");
   try {
@@ -139,6 +155,7 @@ export async function runCli(
           ...(flag("tier") === undefined ? {} : { tier: Number(flag("tier")) }),
           ...(flag("builder") === "ui" || flag("builder") === "fullstack" ? { builder: flag("builder") as "ui" | "fullstack" } : {}),
           originThreadId: ctx.threadId ?? null,
+          alone: flag("alone") === "true",
         });
         if (item.key !== key) return ok(item, `${key} rides with ${item.key} in lane "${item.lane}": built, reviewed and shipped with it.`);
         return ok(item, `${item.key} queued in lane "${item.lane}" (${item.status}).`);
@@ -228,6 +245,12 @@ export async function runCli(
         const closed = await engine.closeAsk(thread(), rest[0]);
         return ok(closed, `Closed: ${closed.question}`);
       }
+      case "return": {
+        const stage = flag("stage");
+        if (rest[0] === undefined || stage === undefined) break;
+        const back = await engine.returnToStage(itemByKey(rest[0]).id, stage);
+        return ok(back, `${back.key} is back in ${stage}, in its existing thread. Its review runs again when it reports.`);
+      }
       case "rereview": {
         const sent = await engine.rereview(itemByKey(rest[0]).id);
         return ok(sent, `${sent.key} is back in review in a fresh thread.`);
@@ -250,7 +273,7 @@ export async function runCli(
         return ok({ message: text }, text);
       }
       case "reopen-check": {
-        const item = await engine.reopenCheck(projectId(), rest[0] ?? "", flags.has("approved"));
+        const item = await engine.reopenCheck(projectId(), rest[0] ?? "", flags.has("approved"), flags.has("void"));
         return ok(item, flags.has("approved") ? `${item.key} is approved and back in its ship stage (${item.status}).` : `${item.key} is back at the founder gate (${item.status}); its check is in the inbox.`);
       }
       case "check-images": {
@@ -291,6 +314,20 @@ export async function runCli(
         const report = await engine.retitle(projectId());
         return ok(report, report.length === 0 ? "Nothing to retitle." : report.join("\n"));
       }
+      case "check-waits": {
+        const lines = await engine.checkStaleWaits(projectId());
+        return ok({ nudged: lines }, lines.length === 0 ? "No stage has waited past its stated time." : lines.join("\n"));
+      }
+      case "tracker-sync": {
+        const lines = await engine.followTracker(projectId());
+        const text = lines.length === 0 ? "Every open ticket is still open in the tracker." : lines.join("\n");
+        return ok({ changes: lines }, text);
+      }
+      case "wait": {
+        if (rest.length === 0) break;
+        const text = await engine.wait(thread(), rest.join(" "));
+        return ok({ message: text }, text);
+      }
       case "note": {
         if (rest.length === 0) break;
         const text = await engine.setNote(thread(), rest.join(" "));
@@ -311,10 +348,31 @@ export async function runCli(
             : entries.map((e) => `${e.id}  [${e.kind}] ${e.from}: ${e.question}`).join("\n"),
         );
       }
+      case "background": {
+        if (ctx.threadId === undefined || rest.length === 0) break;
+        const minutes = flag("minutes");
+        return { exitCode: 0, stdout: await engine.background(ctx.threadId, rest.join(" "), minutes === undefined ? null : Number(minutes)) };
+      }
+      case "assess": {
+        if (rest[0] === undefined) break;
+        return { exitCode: 0, stdout: await engine.assess(projectId(), ctx.threadId ?? null, rest[0]) };
+      }
+      case "restart": {
+        const handoffFile = flag("handoff-file");
+        const handoff = handoffFile === undefined ? flag("handoff") : readFileSync(handoffFile, "utf8");
+        const item = await engine.restartStage(itemByKey(rest[0]).id, flags.has("owner"), { stage: flag("stage"), handoff });
+        return ok(item, flags.has("owner") ? `${item.key} has a new issue owner.` : `${item.key}: ${flag("stage") ?? "its current stage"} started in a fresh thread.`);
+      }
+      case "retry": {
+        if (rest[0] === undefined) break;
+        await engine.retry(rest[0]);
+        return { exitCode: 0, stdout: `Retried ${rest[0]}.` };
+      }
       case "approve": {
         if (rest[0] === undefined) break;
-        const item = await engine.approveCheck(rest[0]);
-        return ok(item, `${item.key} approved (${item.status}).`);
+        const result = await engine.approveCheck(rest[0], flag("untested") === "true");
+        if ("needsConfirm" in result) return { exitCode: 1, stderr: `${result.needsConfirm}\nTo approve without trying it: bb solo-factor approve ${rest[0]} --untested` };
+        return ok(result, `${result.key} approved (${result.status}).`);
       }
       case "retag": {
         const [id, kind] = rest;
@@ -330,7 +388,14 @@ export async function runCli(
       }
       case "agent": {
         const [action, agentId] = rest;
-        if (agentId === undefined || (action !== "start" && action !== "rotate")) break;
+        if (agentId === undefined) break;
+        if (action === "adopt") {
+          const handoff = await engine.adoptAgent(projectId(), agentId, thread());
+          return ok(handoff, handoff.previousThreadId === null
+            ? `This chat already holds ${agentId}. Its memory is in ${handoff.memoryPath}.`
+            : `This chat now holds ${agentId}. Read ${handoff.memoryPath} and check the prior chat with bb thread log ${handoff.previousThreadId} for work it had not recorded.`);
+        }
+        if (action !== "start" && action !== "rotate") break;
         const state =
           action === "start"
             ? await engine.startAgent(projectId(), agentId)
@@ -343,6 +408,23 @@ export async function runCli(
         const state = await engine.promptAgent(projectId(), agentId, text.join(" "));
         return ok(state, `Prompt sent to ${agentId} (thread ${state.threadId}).`);
       }
+      case "quota": {
+        const [action] = rest;
+        if (action === "status") {
+          const waits = store.listQuotaWaits(projectId());
+          return ok(waits, waits.length === 0 ? "No Factory chats are waiting for usage." : waits.map((wait) =>
+            `${wait.threadId} · ${wait.providerId} · ${wait.resetsAt === null ? "waiting for a manual retry" : new Date(wait.resetsAt).toLocaleString()}`).join("\n"));
+        }
+        if (action !== "wake-claude") break;
+        if (ctx.threadId !== undefined && store.getAgent(projectId(), "mechanic").threadId !== ctx.threadId) {
+          throw new FactoryError("Ask the Mechanic to wake Claude after switching accounts.");
+        }
+        const result = await engine.wakeClaudeQuotaWaits(projectId());
+        return ok(result, [
+          `Released ${result.resumed.length} Claude quota wait(s).`,
+          ...result.failed.map((failure) => `${failure.threadId} is still waiting. ${failure.reason}`),
+        ].join("\n"));
+      }
       case "role": {
         const [roleId] = rest;
         const config = store.getConfig(projectId());
@@ -354,8 +436,13 @@ export async function runCli(
         if (permission !== undefined && !["", "accept-edits", "auto", "full"].includes(permission)) {
           throw new FactoryError("--permission is accept-edits, auto or full.");
         }
+        const exhaustion = flag("when-exhausted");
+        if (exhaustion !== undefined && exhaustion !== "wait" && exhaustion !== "ask") {
+          throw new FactoryError("--when-exhausted is ask or wait.");
+        }
         const next = {
           ...role,
+          waitForReset: exhaustion === undefined ? role.waitForReset : exhaustion === "wait",
           providerId: flag("provider") ?? role.providerId,
           model: flag("model") ?? role.model,
           reasoningLevel: flag("reasoning") ?? role.reasoningLevel,
@@ -387,22 +474,50 @@ export async function runCli(
         store.setConfig(projectId(), { ...config, stages: { ...config.stages, [stageId]: next } });
         return ok(next, `${stageId}: role ${next.role}\n${next.prompt}`);
       }
-      case "config":
+      case "config": {
+        const verify = flag("check-verify-command");
+        if (verify !== undefined) store.setConfig(projectId(), { ...store.getConfig(projectId()), checkVerifyCommand: verify });
         return { exitCode: 0, stdout: JSON.stringify(store.getConfig(projectId()), null, 2) };
+      }
+      case "tickets-config": {
+        const config = store.getConfig(projectId());
+        const next = {
+          ...config,
+          ticketsPath: flag("path") ?? config.ticketsPath,
+          vaultSyncCommand: flag("sync-command") ?? config.vaultSyncCommand,
+          ticketKeyPrefix: flag("prefix") ?? config.ticketKeyPrefix,
+        };
+        store.setConfig(projectId(), next);
+        const shown = { ticketsPath: next.ticketsPath, vaultSyncCommand: next.vaultSyncCommand, ticketKeyPrefix: next.ticketKeyPrefix };
+        return ok(shown, `Tickets: ${next.ticketsPath || "(none)"}; commit with: ${next.vaultSyncCommand || "(not committed)"}; key prefix: ${next.ticketKeyPrefix || "(from existing tickets)"}.`);
+      }
+      case "ticket": {
+        if (tickets === undefined) throw new FactoryError("Tickets are not available here.");
+        if (rest.length === 0 || rest[0] === "help") return { exitCode: 0, stdout: TICKET_USAGE };
+        const path = flag("path");
+        const ticketStore = tickets.forProject(
+          flag("project") ?? ctx.projectId,
+          path === undefined ? undefined : { path, syncCommand: flag("sync-command") ?? "" },
+        );
+        const result = await runTicketCommand(rest, flag, flags, ticketStore, (key) => flag("as") ?? (ctx.threadId === undefined ? "Script" : engine.actorName(ctx.threadId, key)));
+        if (result === null) return { exitCode: 1, stderr: TICKET_USAGE };
+        return ok(result.value, result.text);
+      }
     }
     return { exitCode: 1, stderr: usage };
   } catch (error) {
-    if (error instanceof FactoryError || (error instanceof Error && error.name === "ZodError")) {
+    if (error instanceof FactoryError || error instanceof TicketError || (error instanceof Error && error.name === "ZodError")) {
       return { exitCode: 1, stderr: error.message };
     }
     return { exitCode: 1, stderr: `Factory error: ${error instanceof Error ? error.message : String(error)}` };
   }
 }
 
-export function describeRole(role: { providerId: string; model: string; reasoningLevel: string; fallbackModel?: string; fallbackProviderId?: string }): string {
+export function describeRole(role: { providerId: string; model: string; reasoningLevel: string; fallbackModel?: string; fallbackProviderId?: string; waitForReset?: boolean }): string {
   const parts = [role.providerId, role.model, role.reasoningLevel].filter((part) => part !== "");
   const base = parts.length === 0 ? "project default" : parts.join(" · ");
-  return role.fallbackModel ? `${base} (falls back to ${[role.fallbackProviderId, role.fallbackModel].filter(Boolean).join(" ")})` : base;
+  const fallback = role.fallbackModel ? ` (falls back to ${[role.fallbackProviderId, role.fallbackModel].filter(Boolean).join(" ")})` : "";
+  return `${base}${fallback}${role.waitForReset ? " · waits for reset when exhausted" : ""}`;
 }
 
 export function formatStatus(store: FactoryStore, projectId: string): string {

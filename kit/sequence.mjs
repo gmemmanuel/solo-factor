@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Swimlanes: which tickets can be built side by side, and which must wait.
 //
-// The split of work is deliberate. Scripts collect the evidence (open tickets,
-// each plan's declared files, what in-flight branches really changed, the
-// tracker's blockers) and enforce the rules. The Architect makes the
+// The split of work is deliberate. Scripts collect the evidence (open tickets
+// and what blocks them, each plan's declared files, what in-flight branches
+// really changed) and enforce the rules. The Architect makes the
 // judgments a script cannot: whether two tickets that touch the same file
 // really collide, and which lane a new ticket belongs in. The judgments live
 // in a schedule file the Architect writes; this script refuses a schedule that
@@ -15,7 +15,6 @@
 //   node scripts/factory/sequence.mjs show        print the lanes as a table
 //   node scripts/factory/sequence.mjs publish     validate, then sync the factory's lanes
 //   node scripts/factory/sequence.mjs refresh     no judgment: carry the last schedule forward
-//   node scripts/factory/sequence.mjs reconcile [--apply]   make tracker labels match the plans
 //
 // Exit codes: 0 done, 1 the schedule or the evidence is wrong, 3 (refresh) a
 // ticket has no lane yet or the carried schedule no longer fits: the Architect
@@ -27,10 +26,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { keyRegex, loadConfig, mainCheckout, plansDir, repoRoot, sharedDir } from './config.mjs';
-import { board as linearBoard, resolveKey, setLabels } from './linear.mjs';
-import { bbProject, factoryItems, planFiles } from './plan-doc.mjs';
-import { builderOf, planReviewed, surfacesOf, tierOf } from './plan-surfaces.mjs';
+import { keyRegex, loadConfig, mainCheckout, repoRoot, sharedDir, ticketsDir } from './config.mjs';
+import { bbProject, factoryItems } from './plan-doc.mjs';
+import { builderOf, surfacesOf, tierOf } from './plan-surfaces.mjs';
+import { OPEN_STATUSES, listTickets, planReviewed } from './tickets.mjs';
 
 const CLOSED = new Set(['done', 'archived', 'cancelled']);
 const PIPELINE_BY_STEP = { review: 'planned', build: 'reviewed', 'small-bug': 'small-bug', later: 'planned' };
@@ -43,7 +42,7 @@ function require_(condition, message) {
 
 /**
  * One ticket's next step, from evidence only:
- *   in-flight  the factory is working it, or the tracker says it has started
+ *   in-flight  the factory is working it
  *   later      parked by the founder
  *   small-bug  its ticket is its plan
  *   build      a plan exists and an independent review of it is recorded
@@ -61,70 +60,59 @@ export function stepOf({ plan, reviewed, smallBug, later, inFlight, queued }) {
 }
 
 /**
- * Merge the three sources into one board. Pure.
- *   plans    [{ key, title, file, surfaces|null, tier, builder, reviewed }]
- *   tracker  [{ key, title, url, priority, stateType, labels, blockedBy }] or null (no tracker)
+ * Merge the sources into one board. Pure.
+ *   tickets  the planning repository's tickets, each with what its plan says:
+ *            [{ key, title, type, status, priority, blockedBy, planPath, hasPlan, surfaces|null, tier, builder, reviewed }]
  *   factory  the factory's items, or null (bb not reachable)
  *   branches { KEY: [files the branch really changed] }
  */
-export function buildBoard({ plans, tracker, factory, branches = {}, labels }) {
-  const byKey = new Map();
-  const entry = (key) => {
-    const upper = key.toUpperCase();
-    if (!byKey.has(upper)) byKey.set(upper, { key: upper, title: upper, url: '', priority: 0, labels: [], blockedBy: [], plan: null, surfaces: null, tier: null, builder: null, reviewed: false, factoryStatus: null, pipeline: null, smallBug: false, later: false, started: false });
-    return byKey.get(upper);
-  };
-  const live = (factory ?? []).filter((item) => item.status !== 'cancelled');
-  const finished = new Set(live.filter((item) => CLOSED.has(item.status)).map((item) => item.key.toUpperCase()));
-
-  if (tracker) {
-    // With a tracker, the tracker decides which tickets are open.
-    for (const issue of tracker) Object.assign(entry(issue.key), { title: issue.title, url: issue.url ?? '', priority: issue.priority ?? 0, labels: issue.labels ?? [], blockedBy: (issue.blockedBy ?? []).map((key) => key.toUpperCase()), started: issue.stateType === 'started' });
+export function buildBoard({ tickets, factory, branches = {} }) {
+  const live = (factory ?? []).filter((item) => !CLOSED.has(item.status));
+  const itemFor = new Map(live.map((item) => [item.key.toUpperCase(), item]));
+  const notClosed = new Set(tickets.filter((ticket) => !['done', 'canceled'].includes(ticket.status)).map((ticket) => ticket.key));
+  const rows = [];
+  for (const ticket of tickets) {
+    const item = itemFor.get(ticket.key);
+    // Open work is a filed or parked ticket, or anything the factory is still holding.
+    if (!OPEN_STATUSES.has(ticket.status) && !item) continue;
+    rows.push({ ...ticket, item });
   }
-  for (const plan of plans) {
-    // Without one, a plan that the factory has not finished is open work.
-    if (!tracker && finished.has(plan.key.toUpperCase())) continue;
-    if (tracker && !byKey.has(plan.key.toUpperCase())) continue;
-    const ticket = entry(plan.key);
-    Object.assign(ticket, { plan: plan.file, surfaces: plan.surfaces, tier: plan.tier, builder: plan.builder, reviewed: plan.reviewed });
-    if (ticket.title === ticket.key && plan.title) ticket.title = plan.title;
-  }
+  // The factory may hold a ticket queued by hand that has no ticket file.
   for (const item of live) {
-    const upper = item.key.toUpperCase();
-    if (CLOSED.has(item.status)) continue;
-    if (tracker && !byKey.has(upper)) continue;
-    const ticket = entry(upper);
-    if (ticket.title === ticket.key) ticket.title = item.title;
-    Object.assign(ticket, { factoryStatus: item.status, pipeline: item.pipeline ?? null, smallBug: item.pipeline === 'small-bug', later: item.parked === true, tier: ticket.tier ?? item.tier ?? null, builder: ticket.builder ?? item.builder ?? null });
+    if (rows.some((row) => row.key === item.key.toUpperCase())) continue;
+    rows.push({ key: item.key.toUpperCase(), title: item.title, type: '', status: 'filed', priority: 'normal', blockedBy: [], planPath: null, hasPlan: false, surfaces: null, tier: null, builder: null, reviewed: false, item });
   }
-
-  const tickets = [...byKey.values()].map((ticket) => {
-    const smallBug = ticket.smallBug || ticket.labels.includes(labels.smallBug);
-    const inFlight = (ticket.factoryStatus !== null && ticket.factoryStatus !== 'queued') || ticket.started;
-    const later = (ticket.later || ticket.labels.includes(labels.later)) && !inFlight;
-    const reviewed = tracker ? ticket.labels.includes(labels.planReviewed) : ticket.reviewed;
-    const actual = branches[ticket.key] ?? [];
-    const declared = ticket.surfaces;
+  const out = rows.map((row) => {
+    const item = row.item;
+    const inFlight = Boolean(item) && item.status !== 'queued';
+    const actual = branches[row.key] ?? [];
     return {
-      key: ticket.key,
-      title: ticket.title,
-      url: ticket.url,
-      priority: ticket.priority,
-      step: stepOf({ plan: ticket.plan, reviewed, smallBug, later, inFlight, queued: ticket.factoryStatus === 'queued' }),
-      pipeline: ticket.pipeline,
-      tier: ticket.tier,
-      builder: ticket.builder,
-      plan: ticket.plan,
-      blockedBy: ticket.blockedBy.filter((key) => byKey.has(key)).sort(),
+      key: row.key,
+      title: row.title,
+      priority: row.priority,
+      step: stepOf({
+        plan: row.hasPlan,
+        reviewed: row.reviewed,
+        smallBug: row.type === 'small-bug' || item?.pipeline === 'small-bug',
+        later: (row.status === 'later' || item?.parked === true) && !inFlight,
+        inFlight,
+        queued: item?.status === 'queued',
+      }),
+      pipeline: item?.pipeline ?? null,
+      tier: row.tier ?? item?.tier ?? null,
+      builder: row.builder ?? item?.builder ?? null,
+      plan: row.hasPlan ? row.planPath : null,
+      // Only a ticket that is still open blocks; a finished blocker no longer does.
+      blockedBy: row.blockedBy.filter((key) => notClosed.has(key)).sort(),
       // What it will touch: what its plan declares plus what its branch already changed.
-      files: [...new Set([...(declared ?? []), ...actual])].sort(),
+      files: [...new Set([...(row.surfaces ?? []), ...actual])].sort(),
       actualFiles: [...actual].sort(),
-      // A surface is measured when a plan declared it. A small bug's brief or an unplanned ticket is not.
-      surfaceMeasured: declared !== null && declared.length > 0,
+      // A surface is measured when a plan declared it. A small bug's ticket or an unplanned ticket is not.
+      surfaceMeasured: row.surfaces !== null && row.surfaces !== undefined && row.surfaces.length > 0,
     };
   });
-  tickets.sort((a, b) => a.key.localeCompare(b.key, undefined, { numeric: true }));
-  return { tickets };
+  out.sort((a, b) => a.key.localeCompare(b.key, undefined, { numeric: true }));
+  return { tickets: out };
 }
 
 export function boardDigest(board) {
@@ -273,7 +261,7 @@ export function toSync(result, { ticketUrl = '' } = {}) {
         leftOut.push(`${ticket.key}: in flight`);
         return [];
       }
-      const link = ticket.url || (ticketUrl ? ticketUrl.replace('{key}', ticket.key) : '');
+      const link = ticketUrl ? ticketUrl.replace('{key}', ticket.key) : '';
       return [{
         key: ticket.key,
         title: ticket.title,
@@ -330,26 +318,18 @@ function git(root, args) {
   return execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 }
 
-function readPlans(root, config) {
-  const dir = plansDir(root, config);
-  const pattern = keyRegex(config);
-  const plans = [];
-  for (const file of planFiles(dir)) {
-    const match = pattern.exec(file);
-    if (!match) continue;
-    const full = path.join(dir, file);
-    const body = readFileSync(full, 'utf8');
-    plans.push({
-      key: match[1].toUpperCase(),
-      title: file.replace(/\.md$/, '').replace(new RegExp(`^${match[1]}\\s*-\\s*`, 'i'), ''),
-      file: full,
-      surfaces: surfacesOf(body, root),
-      tier: tierOf(body),
-      builder: builderOf(body),
+/** The planning repository's tickets, each with what its plan declares. */
+function readTickets(root, config) {
+  return listTickets(ticketsDir(root, config)).map((ticket) => {
+    const body = ticket.hasPlan ? readFileSync(ticket.planPath, 'utf8') : null;
+    return {
+      ...ticket,
+      surfaces: body === null ? null : surfacesOf(body, root),
+      tier: body === null ? null : tierOf(body),
+      builder: body === null ? null : builderOf(body),
       reviewed: planReviewed(body),
-    });
-  }
-  return plans;
+    };
+  });
 }
 
 /** Files each ticket's branch has really changed against the base branch, by ticket key. */
@@ -381,13 +361,10 @@ function readBranches(root, config) {
   return out;
 }
 
-async function collect(root, config) {
-  const tracker = config.tracker.kind === 'linear'
-    ? await linearBoard({ team: config.tracker.team, openStates: config.tracker.openStates }, { key: resolveKey(config) })
-    : null;
+function collect(root, config) {
   const factory = factoryItems(root, config);
-  require_(tracker || factory, 'Neither a tracker nor the factory could be read (is the bb app open?). A board built from plans alone would bring shipped tickets back.');
-  return buildBoard({ plans: readPlans(root, config), tracker, factory, branches: readBranches(root, config), labels: config.tracker.labels });
+  if (factory === null) console.error('Note: the factory could not be read (is the bb app open?), so work in flight is not marked. The board is the ticket files alone.');
+  return buildBoard({ tickets: readTickets(root, config), factory, branches: readBranches(root, config) });
 }
 
 function stateFiles(root) {
@@ -401,7 +378,7 @@ function readJson(file) {
 }
 
 function publish(root, config, result) {
-  const { lanes, leftOut } = toSync(result, { ticketUrl: config.tracker.url });
+  const { lanes, leftOut } = toSync(result);
   const bin = process.env.BB_BIN || (existsSync(path.join(os.homedir(), '.bb', 'bin', 'bb')) ? path.join(os.homedir(), '.bb', 'bin', 'bb') : 'bb');
   const project = bbProject(root, config);
   const sent = spawnSync(bin, ['solo-factor', 'sync', JSON.stringify({ lanes }), ...(project ? ['--project', project] : [])], { encoding: 'utf8' });
@@ -419,7 +396,7 @@ async function main() {
   const checked = (board, schedule) => validate({ board, schedule, previous: readJson(files.published), maxLanes: config.lanes.max, ignore });
 
   if (command === 'collect') {
-    const board = await collect(root, config);
+    const board = collect(root, config);
     writeFileSync(files.board, `${JSON.stringify(board, null, 2)}\n`);
     console.log(`Board: ${board.tickets.length} open ticket(s). board_sha256: ${boardDigest(board)}`);
     for (const ticket of board.tickets) console.log(`  ${ticket.key}  ${ticket.step.padEnd(9)}  ${ticket.surfaceMeasured ? `${ticket.files.length} file(s)` : 'surface not declared'}${ticket.blockedBy.length ? `  blocked by ${ticket.blockedBy.join(', ')}` : ''}  — ${ticket.title}`);
@@ -429,27 +406,7 @@ async function main() {
     console.log(`\nBoard: ${files.board}\nWrite the schedule to: ${files.schedule}`);
     return 0;
   }
-  if (command === 'reconcile') {
-    require_(config.tracker.kind === 'linear', 'reconcile needs tracker.kind "linear".');
-    const options = { key: resolveKey(config) };
-    const board = await linearBoard({ team: config.tracker.team, openStates: config.tracker.openStates }, options);
-    const planned = new Set(readPlans(root, config).map((plan) => plan.key));
-    const { planWritten, planReviewed: reviewedLabel } = config.tracker.labels;
-    let changes = 0;
-    for (const issue of board) {
-      const add = planned.has(issue.key) && !issue.labels.includes(planWritten) && !issue.labels.includes(reviewedLabel) ? [planWritten] : [];
-      // Without a plan there is nothing written and nothing reviewed.
-      const remove = planned.has(issue.key) ? [] : [planWritten, reviewedLabel].filter((label) => issue.labels.includes(label));
-      if (add.length === 0 && remove.length === 0) continue;
-      changes += 1;
-      console.log(`${issue.key}: ${[...add.map((label) => `+${label}`), ...remove.map((label) => `-${label}`)].join(' ')}`);
-      if (flags.includes('--apply')) await setLabels(issue.key, { add, remove }, options);
-    }
-    console.log(changes === 0 ? 'Tracker labels match the plans.' : flags.includes('--apply') ? `Corrected ${changes} ticket(s).` : `${changes} ticket(s) would change; rerun with --apply.`);
-    return 0;
-  }
-
-  const board = command === 'refresh' ? await collect(root, config) : readJson(files.board);
+  const board = command === 'refresh' ? collect(root, config) : readJson(files.board);
   require_(board, 'No board yet. Run: sequence.mjs collect');
 
   if (command === 'refresh') {
@@ -490,7 +447,7 @@ async function main() {
     writeFileSync(files.published, `${JSON.stringify(schedule, null, 2)}\n`);
     return 0;
   }
-  console.error('usage: sequence.mjs collect | validate | show | publish | refresh | reconcile [--apply]');
+  console.error('usage: sequence.mjs collect | validate | show | publish | refresh');
   return 2;
 }
 
