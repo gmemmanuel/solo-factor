@@ -84,7 +84,7 @@ Non-obvious decisions and process knowledge for agents working on the Factory pl
 - **Vitest must be limited to `tests/`.** `.context/live/` holds a checkout of bb with its own test files.
 - **Headless Chromium from the Playwright cache takes the screenshot:** `chrome-headless-shell --headless --screenshot=… --virtual-time-budget=15000 <url>`.
 
-- **Polling git while another process commits makes the commit fail.** `git status` refreshes the index and takes `index.lock`; the plugin's vault commit then fails. In checks, poll with `GIT_OPTIONAL_LOCKS=0`. The real vault has the same contention (Obsidian Git, other agents), so ticket commits retry within seconds rather than a minute.
+- **Polling git while another process commits makes the commit fail.** `git status` refreshes the index and takes `index.lock`; the plugin's commit then fails. In checks, poll with `GIT_OPTIONAL_LOCKS=0`. A real planning repository has the same contention (a notes app syncing, other agents), so ticket commits retry within seconds rather than a minute.
 - **`--project` belongs to bb on every `bb solo-factor` command.** A ticket's own project flag named `--project` silently took the bb project id as its tag. Field flags must not reuse a global flag's name.
 - **Another agent may be running its live check on the default port.** Do not stop it; set `LIVE_CHECK_PORT` to another port.
 - **CLI file paths resolve in the plugin's process, not the caller's directory.** Pass absolute paths to `bb solo-factor ticket import`.

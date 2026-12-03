@@ -2537,7 +2537,7 @@ describe("following the tracker", () => {
     await t.tool("factory_stage_done", "th_2", { outcome: "complete", change_note: NOTE, summary: "Built." });
     await t.tool("factory_stage_done", "th_3", { outcome: "complete", change_note: NOTE, summary: "Reviewed." });
     expect((await t.item("APP-1")).status).not.toBe("done");
-    await t.tool("factory_stage_done", "th_4", { outcome: "complete", summary: "Merged https://github.com/gmemmanuel/justus/pull/2250 at abc123." });
+    await t.tool("factory_stage_done", "th_4", { outcome: "complete", summary: "Merged https://github.com/acme/store/pull/2250 at abc123." });
     expect((await t.item("APP-1")).status).toBe("done");
     await new Promise((resolve) => setTimeout(resolve, 50));
     const list = JSON.parse((await t.harness.behavior.runCli(["ticket", "list", "--all", "--json"], { projectId: PROJECT })).stdout!).tickets;
