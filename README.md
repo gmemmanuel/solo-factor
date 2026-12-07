@@ -23,9 +23,10 @@ Everything here exists because something went wrong without it.
 
 ## What you get
 
-- **Swimlanes.** Tickets that would collide (same files, same deploy slot,
-  one depending on another) share a lane and run one at a time. Lanes run
-  side by side, up to a limit you set. Every plan declares the files it
+- **Swimlanes.** A lane is an area of your product. Everything that can run
+  does, highest priority first, for as long as your machine has memory free.
+  A ticket that would collide with another (the same files, or a
+  dependency) waits for it. Every plan declares the files it
   will touch; a script finds the overlaps and each ticket's blockers, the
   Architect judges which are real collisions, and the script refuses a
   schedule that contradicts the evidence.
@@ -44,6 +45,14 @@ Everything here exists because something went wrong without it.
   for the reset or moves to its backup model; a dropped connection is
   retried; long commands run in terminals that outlive a turn; a stage that
   is waiting on another agent says so and is checked on.
+- **What it cost, and what is stuck.** A shipped ticket's change note can
+  show its cost, from a command you supply. A watch command, run every
+  minute, tells the Architect about a stall nobody is looking at. A meter at
+  the top of bb shows free memory and disk, and running tickets show the
+  memory their work holds.
+- **An FYI section** in the inbox, for news with nothing to decide, and a
+  broadcast that reaches every running stage at once when a rule changes or
+  an outage ends.
 - **Blinded assessment as a service.** `bb solo-factor assess` hands a
   folder of packets to independent assessors the builder never talks to,
   for judging output a test cannot.
@@ -157,7 +166,7 @@ make:
 | Who merges | The ship stage on green CI, once you have watched a few tickets |
 | What agents may do unasked in dev | Deploy to dev, seed test accounts; never touch production |
 | Which standing agents to start | Architect and Mechanic now; Observer when there are real users |
-| How many tickets at once | 2 or 3 to start |
+| How much runs at once | A cap of 3 or 4 working stages to start |
 | Where the planning repository lives, and its ticket prefix | Beside your product repository; a short prefix such as `APP` |
 | Move open tickets in from your old tracker, or start fresh | Move them in, and stop using the old one |
 | Keep your own skills or use the bundled ones, per stage | Yours where they exist and are good |

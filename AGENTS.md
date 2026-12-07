@@ -6,7 +6,7 @@ This repository is meant to be forked and changed by the founder who runs it, us
 
 ## What this is for
 
-A founder builds a product with a pipeline of independent agents: plan, review plan, build, review code, ship. Moving tickets between those agents by hand is the founder's whole day. This plugin does the moving: it starts each stage in its own thread on the model chosen for that role, keeps colliding work in sequence with swimlanes, and puts only real founder decisions in one inbox.
+A founder builds a product with a pipeline of independent agents: plan, review plan, build, review code, ship. Moving tickets between those agents by hand is the founder's whole day. This plugin does the moving: it starts each stage in its own thread on the model chosen for that role, makes colliding work wait its turn, and puts only real founder decisions in one inbox.
 
 **Four layers, kept apart.**
 
@@ -30,6 +30,7 @@ When something is tempting to hardcode, ask which layer it belongs to. It is alm
 | `src/factory/tickets.ts`, `ticketStore.ts`, `ticketHub.ts`, `ticketCli.ts` | Tickets as files: the format (pure), the one writer, per-project stores, the `ticket` commands |
 | `src/app/` | The ticket pages: Backlog, the ticket panel and its markdown editor |
 | `src/factory/assess.ts`, `quota.ts` | Blinded assessment as a service; waiting out and waking usage limits |
+| `src/factory/machine.ts` | Free memory, swap and disk, and memory held per checkout, for the header meter and memory-based admission (macOS tools; empty readings elsewhere) |
 | `app.tsx` | The pages: inbox, swimlanes, standing agents, settings |
 | `skills/` | Shipped with the plugin: `factory` (worker protocol), charters (`factory-architect`, `-issue-owner`, `-mechanic`, `-observer`, `-deployer`, `-integrator`, `-cleaner`, `-contacts`), process (`factory-debug`, `-plan`, `-review-plan`, `-build`, `-review-code`, `-ship`, `-sequence`, `-tracker`) and `factory-onboarding` |
 | `kit/` | Zero-dependency Node scripts installed into a project as `scripts/factory/`: `plan-doc`, `plan-surfaces`, `review-receipt`, `ship-turn`, `turn`, `sequence`, `tickets` (reader), plus `install.mjs`, `planning-init.mjs` and their `*.test.mjs` |

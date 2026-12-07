@@ -273,7 +273,12 @@ async function runButtonChecks(entry, otherThread = null) {
     const viewerImage = page.locator('[data-testid="check-image-viewer"] img').first();
     const previewed = await viewerImage.waitFor({ timeout: 15_000 }).then(() => viewerImage.evaluate((img) => img.complete && img.naturalWidth === 320), () => false);
     check("clicking the image opens it in the panel's image viewer", previewed === true);
+    const controlsBox = await page.locator('[data-testid="check-image-controls"]').boundingBox();
+    const scrollBox = await page.locator('[data-testid="check-image-scroll"]').boundingBox();
+    check("the zoom controls sit above the image, not over it", controlsBox.y + controlsBox.height <= scrollBox.y + 1, `${controlsBox.y + controlsBox.height} / ${scrollBox.y}`);
     const widthBefore = (await viewerImage.boundingBox())?.width ?? 0;
+    const firstZoom = await page.locator('[data-testid="check-image-zoom"]').innerText().catch(() => "");
+    check("the image opens at the panel's width", firstZoom === "100%" && Math.abs(widthBefore - scrollBox.width) < 20, `${firstZoom}, ${widthBefore} in ${scrollBox.width}`);
     await page.locator('[data-testid="check-image-viewer"] button[aria-label="Zoom in"]').click().catch(() => undefined);
     await page.waitForTimeout(500);
     const widthAfter = (await viewerImage.boundingBox())?.width ?? 0;
@@ -426,6 +431,28 @@ async function runButtonChecks(entry, otherThread = null) {
 }
 
 /** The founder uses bb on his phone too: every Factory surface at phone width. */
+/** The Board's rail badge counts finished tickets waiting to be archived (founder, 5 Dec 2026). */
+async function boardBadgeCheck() {
+  const executablePath = findOrInstallBrowser();
+  if (executablePath === null) return check("the Board badge counts finished tickets to archive", false, "No Chromium found.");
+  const { chromium } = await import("playwright-core");
+  const browser = await chromium.launch({ executablePath });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await page.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory`);
+    const selector = '[data-testid="sidebar-navigation-rail"] button[aria-label^="Board"]';
+    const label = await page.waitForFunction((sel) => {
+      const value = document.querySelector(sel)?.getAttribute("aria-label") ?? "";
+      return value.includes("finished to archive") ? value : null;
+    }, selector, { timeout: 20_000, polling: 200 }).then((handle) => handle.jsonValue(), () => null);
+    const drawn = await page.locator(`${selector} [data-nav-rail-badge]`).innerText().catch(() => "");
+    await page.locator(selector).screenshot({ path: join(work, "board-badge.png") }).catch(() => undefined);
+    check("the Board badge counts finished tickets to archive", typeof label === "string" && /\d/.test(drawn), JSON.stringify({ label, drawn }));
+  } finally {
+    await browser.close();
+  }
+}
+
 async function phoneChecks(architectId) {
   const executablePath = findOrInstallBrowser();
   if (executablePath === null) {
@@ -629,6 +656,8 @@ async function ticketChecks(architectId) {
   const waitingKey = bb(["solo-factor", "ticket", "new", "--type", "feature", "--title", "Race week taper card", "--priority", "normal", "--project", project], as(architectId));
   bb(["solo-factor", "enqueue", runningKey, "Rest day nudges", "--lane", "Panel", "--pipeline", "reviewed", "--project", project], as(architectId));
   bb(["solo-factor", "enqueue", waitingKey, "Race week taper card", "--lane", "Panel", "--pipeline", "reviewed", "--project", project], as(architectId));
+  // It waits on the first: lanes no longer hold it, and the room for one agent frees once the echo stage goes quiet.
+  bb(["solo-factor", "wait-set", waitingKey, "--on", runningKey, "--project", project], as(architectId));
   const executablePath = findOrInstallBrowser();
   if (executablePath === null) {
     check("the Backlog page works in a browser", false, "No Chromium found. Run: npx playwright install chromium");
@@ -1176,11 +1205,18 @@ async function main() {
     );
 
     // --- lanes
+    // Lanes no longer make a second ticket wait (5 Dec 2026); room for one agent does.
+    bb(["solo-factor", "config", "--project", project, "--max-running-stages", "1"]);
     bb(["solo-factor", "enqueue", "LIVE-1", "First in lane", "--lane", "Checkout", "--pipeline", "reviewed", "--project", project], as(architect.id));
+    // The echo agent ends its turn at once and a stalled stage frees its slot, so
+    // whether LIVE-2 could start depended on timing (failed twice, 6 Dec 2026).
+    // Holding new starts on memory until LIVE-1 reaches the founder's check makes it certain.
+    bb(["solo-factor", "config", "--project", project, "--min-free-memory", "90"]);
     bb(["solo-factor", "enqueue", "LIVE-2", "Second in lane", "--lane", "Checkout", "--pipeline", "reviewed", "--project", project]);
+    // A small bug is outside the limit, so it starts even with memory held.
     bb(["solo-factor", "enqueue", "LIVE-3", "Other lane", "--lane", "Plan", "--pipeline", "small-bug", "--project", project]);
     check("first ticket in a lane starts", ticket("LIVE-1").status === "running" || ticket("LIVE-1").status === "stalled");
-    check("second ticket in the same lane waits", ticket("LIVE-2").status === "queued");
+    check("with no memory to spare, a second ticket waits", ticket("LIVE-2").status === "queued");
     check("a ticket in another lane starts in parallel", ticket("LIVE-3").status !== "queued");
 
     const build = ticket("LIVE-1").threads.build;
@@ -1284,6 +1320,8 @@ async function main() {
     // A before/after render, as the reviewer's preview harness writes one: left half grey, right half green.
     const shot = join(work, "before-after.png");
     writeFileSync(shot, makePng(320, 160, (x) => (x < 160 ? [200, 200, 200] : [40, 160, 90])));
+    // LIVE-2 may start once LIVE-1 waits on his check.
+    bb(["solo-factor", "config", "--project", project, "--min-free-memory", "0"]);
     bb(["solo-factor", "done", "--outcome", "complete", "--summary", "Helper renamed.", "--founder-check", "Open the greeting screen as demo@example.com and see the new name.", "--screenshot", shot], as(build));
     const gate = await until(() => status().inbox.find((e) => e.kind === "check"));
     check("a visible change waits for the founder to try it before ship", Boolean(gate) && !ticket("LIVE-1").threads.ship);
@@ -1351,9 +1389,15 @@ async function main() {
     const relayed = await until(() => (lastMessage(architect.id).includes("Units differ between plan and code.") ? true : null));
     check("a worker can message the architect", relayed === true);
 
+    // --- one broadcast reaches every running stage, ship included (Architect retro, 7 Dec 2026)
+    const broadcastSaid = bb(["solo-factor", "broadcast", "--project", project, "Dev QA now routes by grant."]);
+    const heard = await until(() => (lastMessage(ship).includes("Dev QA now routes by grant.") ? true : null));
+    check("a broadcast reaches the running ship stage", heard === true && broadcastSaid.includes("LIVE-1"), broadcastSaid.slice(0, 160));
+
     // --- finishing frees the lane
     bb(["solo-factor", "done", "--outcome", "complete", "--summary", "Merged."], as(ship));
     check("the ticket finishes after its last stage", ticket("LIVE-1").status === "done");
+    await boardBadgeCheck();
     await phoneChecks(architect.id);
     {
       // Blinded assessment as a factory service (29 Nov 2026): an Assessor thread on an isolated copy.
@@ -1373,7 +1417,7 @@ async function main() {
     }
     {
       const packets = join(work, "packets-after-limit");
-      // A kept server's earlier run leaves verdicts here, and assess refuses packets that already have one.
+      // A verdict left by an earlier run would make assess refuse the folder.
       rmSync(packets, { recursive: true, force: true });
       mkdirSync(packets, { recursive: true });
       writeFileSync(join(packets, "README.md"), "# Brief");

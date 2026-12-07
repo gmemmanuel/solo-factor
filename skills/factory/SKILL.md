@@ -58,14 +58,20 @@ Rules:
   charter.
 - **The founder tries UI changes, and tickets they flagged, before they ship.**
   Pass `founder_check` with `factory_stage_done` only if your ticket changes
-  what a screen looks like or says, or the founder asked to review this ticket
+  a screen's layout or components, or the founder asked to review this ticket
   before release (its brief, ticket note or tracker ticket says so). Changes
   users notice only through behaviour, such as backend logic, prompts, data
-  or tooling, ship without it. Write it for them: exactly what
-  changed, screen by screen; the branch; how to run it; a dev account that
-  shows the change, either one that exists or one you seeded for this, with
-  how to sign in (keep its email short enough to type on a phone, at most 20
-  characters: `1006@t.qa / pw`); and numbered steps saying what they should see at each.
+  or tooling, ship without it, and so does new or reworded text on an
+  existing screen: new words are not new UI. (A project's `FACTORY.md` may
+  set a stricter gate; follow it.) Say which check it is:
+  `kind: "screenshots"` (the default: the founder judges from the
+  before/after image alone, so give no account or steps) or `kind: "phone"`,
+  kept for a significant change to how something works (onboarding, for
+  example) or a large UI change. Write it for them: exactly what changed,
+  screen by screen; for a phone check also a dev account that shows the
+  change, either one that exists or one you seeded for this (keep its email
+  short enough to type on a phone, at most 20 characters: `1006@t.qa / pw`),
+  and numbered steps saying what they should see at each.
   Attach ONE side-by-side image in `before_after`: every changed screen,
   before on the left and after on the right (the project's preview harness
   writes it, when `FACTORY.md` names one). They judge from it
@@ -127,7 +133,9 @@ bb solo-factor advance APP-12              # send a ticket on to its next stage
 bb solo-factor cancel APP-12
 bb solo-factor done --outcome complete --summary "…"
 bb solo-factor ask "Question?" --option "A: …" --option "B: …" --recommend "A, because …"
+bb solo-factor fyi "News in one sentence." --context "…"   # Architect and Mechanic only: no decision in it
 bb solo-factor message architect "…"
+bb solo-factor broadcast "…" [--agents]   # tell every running stage at once (a changed rule); --agents adds standing agents
 bb solo-factor inbox
 bb solo-factor prompt observer "…"            # hand a standing agent a prompt; starts it if needed
 bb solo-factor role ship --provider codex --model <id> --reasoning low
@@ -139,10 +147,11 @@ project thread.
 
 ## Swimlanes
 
-A lane works one ticket at a time, in order; lanes run side by side, up to the
-configured number of tickets in flight. Put tickets in the same lane when they
-would collide: the same files, the same deployed function, or one depending on
-the other. Put independent tickets in different lanes.
+Lanes organise the work; they do not limit it. Every ticket whose waits are
+clear starts while memory allows, highest priority first, whatever its lane.
+A real dependency is a wait (`blocked_by`); dev functions take turns through
+the dev test turn, and merges through ship. Group tickets in a lane by the
+area they touch.
 
 Pipelines choose where a ticket starts. `bb solo-factor config` lists them; a
 ticket that already has a reviewed plan does not need the planning stages.

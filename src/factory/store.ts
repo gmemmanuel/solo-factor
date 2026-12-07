@@ -113,7 +113,11 @@ export class FactoryStore {
       .prepare(`SELECT data FROM configs WHERE project_id = ?`)
       .get(projectId) as { data: string } | undefined;
     if (row === undefined) return structuredClone(DEFAULT_CONFIG);
-    return withNewDefaults(configSchema.parse(JSON.parse(row.data)));
+    const raw = JSON.parse(row.data) as Record<string, unknown>;
+    // The fixed six running stages retired on 5 Dec 2026: a config saved before
+    // memory admission existed moves to the backstop; a cap set since is kept.
+    if (raw.minFreeMemoryPercent === undefined && raw.maxRunningStages === 6) raw.maxRunningStages = 16;
+    return withNewDefaults(configSchema.parse(raw));
   }
 
   /** Whether this project has a factory of its own (a saved configuration). */

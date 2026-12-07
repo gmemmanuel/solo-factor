@@ -171,8 +171,12 @@ Skip any the repository already answered.
 5. **Which standing agents to turn on now.** Recommend Architect and
    Mechanic today; Observer once there are real users or real traffic to
    read; Deployer when there is a runbook; Integrator and Cleaner later.
-6. **How many tickets at once.** Recommend 2 or 3 to start, not the default
-   8: the founder's attention is the limit, not the machine's.
+6. **How much runs at once.** The factory starts every ticket whose waits
+   are clear while the machine has memory free (20% by default), up to a
+   cap on working stages (16). Recommend starting with a cap of 3 or 4
+   (`bb solo-factor config --max-running-stages 4`): at first the founder's
+   attention is the limit, not the machine's. Raise it once the inbox is
+   quiet.
 7. **How they like to be written to.** Length, format, what to call their
    users. Record the answer in `FACTORY.md` under Project.
 
@@ -217,7 +221,8 @@ That copies the scripts into `scripts/factory/` and writes a starter
 `planning.repo` (the path to the planning repository; relative paths are
 read from the main checkout, so worktrees agree), `baseBranch`,
 `keyPattern` if ticket keys are unusual, `ci.check` (the exact name of the
-required check), `merge.method`, and `lanes.max` (what the founder chose).
+required check), `merge.method`, and `lanes.max` (how many areas the Board
+shows).
 Then prove each script against the real project:
 
 ```sh

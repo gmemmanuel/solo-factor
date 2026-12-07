@@ -43,11 +43,12 @@ test("a ticket's surface is what its plan declares plus what its branch already 
   assert.deepEqual(overlaps(boardOf([plan('APP-1', ['a.ts', 'package-lock.json']), plan('APP-2', ['a.ts', 'package-lock.json'])]), ['package-lock.json']), [{ a: 'APP-1', b: 'APP-2', files: ['a.ts'] }]);
 });
 
-test('independent tickets run side by side; tickets sharing a file in different lanes wait in order', () => {
-  const board = boardOf([plan('APP-1', ['a.ts']), plan('APP-2', ['b.ts']), plan('APP-3', ['a.ts'])]);
-  const result = validate({ board, schedule: schedule(board, [{ name: 'Cart', tickets: ['APP-1'] }, { name: 'Search', tickets: ['APP-2', 'APP-3'] }]) });
+test('independent tickets run side by side; tickets sharing a file wait in order, in one lane or across lanes', () => {
+  const board = boardOf([plan('APP-1', ['a.ts']), plan('APP-2', ['b.ts']), plan('APP-3', ['a.ts']), plan('APP-4', ['b.ts']), plan('APP-5', ['e.ts'])]);
+  const result = validate({ board, schedule: schedule(board, [{ name: 'Cart', tickets: ['APP-1'] }, { name: 'Search', tickets: ['APP-2', 'APP-3', 'APP-4', 'APP-5'] }]) });
   const waits = Object.fromEntries(result.lanes.flatMap((lane) => lane.tickets.map((t) => [t.key, t.waitingOn])));
-  assert.deepEqual(waits, { 'APP-1': [], 'APP-2': [], 'APP-3': ['APP-1'] });
+  // APP-5 shares nothing, so its place in a lane holds it back from nothing.
+  assert.deepEqual(waits, { 'APP-1': [], 'APP-2': [], 'APP-3': ['APP-1'], 'APP-4': ['APP-2'], 'APP-5': [] });
 });
 
 test('a judged overlap needs files, a reason and evidence, and then nobody waits', () => {
@@ -60,10 +61,11 @@ test('a judged overlap needs files, a reason and evidence, and then nobody waits
   assert.throws(() => validate({ board: moved, schedule: schedule(moved, lanes, { coordinate: [judged] }) }), /no longer share a file/);
 });
 
-test("a ticket's blocker orders a lane and makes another lane wait", () => {
+test("a ticket waits for its open blocker, wherever the two sit, and never sits ahead of it in a lane", () => {
   const board = boardOf([plan('APP-1', ['a.ts']), plan('APP-2', ['b.ts'], { blockedBy: ['APP-1'] })]);
   assert.throws(() => validate({ board, schedule: schedule(board, [{ name: 'A', tickets: ['APP-2', 'APP-1'] }]) }), /blocked by APP-1 but sits ahead/);
   assert.deepEqual(validate({ board, schedule: schedule(board, [{ name: 'A', tickets: ['APP-1'] }, { name: 'B', tickets: ['APP-2'] }]) }).lanes[1].tickets[0].waitingOn, ['APP-1']);
+  assert.deepEqual(validate({ board, schedule: schedule(board, [{ name: 'A', tickets: ['APP-1', 'APP-2'] }]) }).lanes[0].tickets[1].waitingOn, ['APP-1']);
 });
 
 test('a schedule is refused when stale, incomplete, duplicated, over the lane limit, or reshuffled', () => {

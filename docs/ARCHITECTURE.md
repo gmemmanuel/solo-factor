@@ -9,8 +9,8 @@ Founder ──► Architect (standing thread, main checkout)
                 │  factory_enqueue
                 ▼
         ┌──────────── lanes ────────────┐
-        │ Checkout:  APP-12 ─► APP-15 ─► … │   one ticket at a time per lane
-        │ Plan:   APP-20 ─► …           │   lanes run side by side, up to the cap
+        │ Checkout:  APP-12   APP-15   … │   a lane is an area, not a queue
+        │ Plan:   APP-20   …             │   whatever has no open wait runs, by priority
         └───────────────────────────────┘
                 │ each ticket: its own worktree
                 ▼
@@ -58,7 +58,8 @@ Per bb project, falling back to `src/factory/defaults.ts`:
 - **roles**: provider, model, thinking level, permission mode, and optional backup provider, model and effort. Factory settings lists roles used by persistent agents first, then worker roles.
 - **stages**: label, role, one-line prompt naming a skill (a bundled `factory-*` process skill by default, a project's own after `bb solo-factor stage`), and whether it is a review.
 - **pipelines**: ordered stage lists. Defaults: `full`, `planned` (starts at plan review), `reviewed` (starts at build), `small-bug`.
-- **maxActiveItems**: tickets in flight across all lanes. Default 8.
+- **maxRunningStages** and **minFreeMemoryPercent**: a new stage starts only under the cap on working stages (default 16) and while the machine reports enough free memory (default 20%; macOS only, skipped where the reading is unavailable).
+- **watchCommand**, **ticketCostCommand**: optional project commands. The first runs every minute and sends each new line to the Architect; the second's first line shows on a shipped ticket's change note.
 - **agents**: standing agents, each with a role, a charter skill, and a memory file path in the repo.
 
 The Factory archives an Assessor thread after it copies available verdicts back and reports any missing packets. A provider limit parks the same assessor and notifies its requesting stage of the reason and retry time. BB queues the exact interrupted turn. The assessment record limits it to one automatic retry. A terminal failure returns any available verdicts and identifies missing packets for the requester. The transcript stays in BB’s archive.
@@ -102,7 +103,7 @@ Every ticket has one thread the founder talks to: its **issue owner**. A stage m
 - **Names.** A thread is titled with its role (`Issue owner`, `Execution`, `Code review`, `Ship`); the workspace is named for the ticket with `environments.update`, once bb has assigned the worktree.
 - **The factory still moves tickets.** The owner never starts a stage. A separate code reviewer always runs; findings go to the builder directly.
 - **The ticket note.** The owner keeps a short note through `factory_ticket_note`. The engine stores it and appends it to everything it hands the owner, so it survives compaction.
-- **A reply in the thread answers the inbox.** When the founder starts a turn in a thread that has an open ask, the ask closes. bb raises no event for that, so on `thread.active` the server reads the thread's latest `client/turn/requested` event and checks its initiator.
+- **A reply in the thread answers the inbox.** When the founder starts a turn in a thread that has one open ask, the ask closes with no answer stored. With several open, none closes. A message that carries a reply pill answers only that pill's ask. bb raises no event for that, so on `thread.active` the server reads the thread's latest `client/turn/requested` event and checks its initiator.
 
 ## Small bugs
 
@@ -120,6 +121,7 @@ A project keeps its tickets as files in its planning repository: `Tickets/<KEY> 
 - **Screens** (`src/app/tickets.tsx`). The **Board** (the swimlanes page, renamed) holds filed, in-flight and parked (`later`) work. The **Backlog** shows status `backlog` only: a column per **backlog category**, in the order set in Factory settings (`backlogCategories`; by default Ideas, Product backlog, Bugs & tech debt), and a row per priority with empty rows hidden. Cards are bordered, ordered by rank within a cell; desktop drags move a card before another (taking its priority and category) or into an empty cell (that priority and category); on a phone the categories are tabs, so each card is drawn once. **Done** lists done and canceled tickets, newest first, searchable. The **ticket panel** edits title, status, category, priority and type inline, and the ticket's text (the body above Activity) with Edit, a rich-text editor over markdown (`src/app/ticketBodyEditor.tsx`, Milkdown; headings, bold, lists and links show formatted, `## ` and `- ` convert as typed, toolbar and shortcuts), Save and Cancel pinned to the panel's bottom edge; the save is markdown in which every top-level block he did not change keeps its original text byte for byte (`src/app/markdownStitch.ts`), so opening and saving without an edit writes nothing; a save carries the body it started from and is refused if the file's body changed since (Activity added meanwhile is kept, since a save never touches it). It shows blockers, branch, PR link, body, plan (folded), mockups and activity. Moving a ticket to the backlog without a category asks for one, prefilled from its type (`bugs` for defects and chores, else `product`). The panel opens from the Backlog, Done, and any Board card (the whole card, 29 Nov 2026). **Leaving the Board** (status backlog, later, done or canceled, from the panel or a backlog drag): `engine.boardHold` refuses it with one plain line, shown in the panel, while the Factory has started the ticket or the ticket it rides with; otherwise the ticket file changes first and `engine.releaseQueued` drops its queued item (riders re-home through `rehome`) or takes it off a waiting host's riders, then re-sequences. "In progress" is derived and never set. **New ticket** on the Backlog (`src/app/newTicket.tsx`, RPC `ticketCreate`) files through the store: title, type, priority, status (backlog by default, filed for the Board, later), category defaulting from the type, optional project, and the three sections in the rich editor, assembled with `templateBody`; its panel opens. The founder's edits are signed "Founder".
 - **The Factory closes what it ships.** When a ticket's pipeline finishes and its last report names the merged pull request, the ticket and the small bugs riding with it are set done in their files, signed "Factory", with that pull request number. A finish with no pull request in the report (a lone small bug's fix stage that pushed without shipping) leaves the ticket open with a note. Closure does not depend on the ship skill remembering.
 - **The Factory follows its own tickets.** With a tickets folder, the tracker check (`followTracker`) reads ticket statuses from the files and runs no `trackerStatesCommand`: a ticket set done or canceled closes its lane item, and a wait on it clears.
+- **Waits hold the build, not the plan review**. A ticket's waits (its open `blocked_by` tickets plus any added by hand) are checked by `stillWaiting` only from the build stage on: a planned ticket's plan review starts as soon as its lane is free, and `forward` holds it queued at the build with "build waits until X is done". A wait clears when the other ticket closes, whether the waiting ticket is queued or still in plan review. A small bug never rides with a ticket that has waits. `bb solo-factor wait-set <KEY> [--on <KEY>]...` replaces a ticket's waits (none clears them).
 
 ## Standing agents
 

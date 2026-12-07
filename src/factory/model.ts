@@ -64,8 +64,14 @@ export const configSchema = z.object({
   defaultPipeline: z.string().min(1),
   /** Tickets being worked at once, across all lanes. */
   maxActiveItems: z.number().int().min(1).max(64),
-  /** Stages with a running agent at once, across all lanes: the founder's memory limit (six, 2026-11-15). */
-  maxRunningStages: z.number().int().min(1).max(64).default(6),
+  /**
+   * A backstop on stages with a working agent at once. The real limit is
+   * measured memory (`minFreeMemoryPercent`): the founder retired the fixed six
+   * on 5 Dec 2026 ("tickets are not the compute cost").
+   */
+  maxRunningStages: z.number().int().min(1).max(64).default(16),
+  /** A new stage starts only while the machine reports at least this much memory free. Read with macOS's memory_pressure; where that is unavailable the reading is empty and this limit does not apply. */
+  minFreeMemoryPercent: z.number().int().min(0).max(90).default(20),
   agents: z.record(z.string(), standingAgentSchema),
   /** Where a ticket is tracked, with {key} for its number. Empty means no link. */
   ticketUrl: z.string().max(300).default(""),
@@ -85,6 +91,19 @@ export const configSchema = z.object({
    * failure approves anyway, with a log line. Empty: approvals are not checked.
    */
   checkVerifyCommand: z.string().max(500).default(""),
+  /**
+   * Run every minute in the project's checkout. Each line it prints is sent to
+   * the Architect once (a line it printed in the last hour is not sent again),
+   * so a stall nobody is watching gets seen (a shared turn that froze with
+   * nothing holding it and many waiting, say). Empty: nothing runs.
+   */
+  watchCommand: z.string().max(500).default(""),
+  /**
+   * Run in the project's checkout with a ticket key as its argument when the
+   * founder opens a shipped ticket's change note; its first line is shown there
+   * (what the ticket cost to build and test, for example). Empty: nothing.
+   */
+  ticketCostCommand: z.string().max(500).default(""),
   /**
    * The project's tickets folder (one folder per ticket, `ticket.md` inside),
    * usually `<planning vault>/Tickets`. Empty: no ticket tools or pages.
@@ -222,7 +241,7 @@ export const itemSchema = z.object({
   pr: z.number().nullable().default(null),
   /** A long command the factory runs for the stage in a bb terminal, which outlives the stage's turn. */
   background: z
-    .object({ terminalId: z.string(), command: z.string(), startedAt: z.number(), expectedMinutes: z.number().nullable() })
+    .object({ terminalId: z.string(), command: z.string(), startedAt: z.number(), expectedMinutes: z.number().nullable(), overdueSent: z.boolean().default(false), queueEvents: z.string().nullable().default(null) })
     .nullable()
     .default(null),
   /** This stall went to the issue owner; if the stage stays quiet the founder hears next. */
@@ -241,6 +260,7 @@ export const INBOX_KINDS = [
   "check",
   "test",
   "todo",
+  "fyi",
 ] as const;
 export type InboxKind = (typeof INBOX_KINDS)[number];
 
@@ -258,7 +278,8 @@ export const inboxSchema = z.object({
   context: z.string(),
   options: z.array(z.string()),
   recommendation: z.string(),
-  status: z.enum(["open", "answered", "dismissed"]),
+  /** "closed": settled in its thread or by its agent, with no answer of the founder's stored. */
+  status: z.enum(["open", "answered", "closed", "dismissed"]),
   answer: z.string(),
   createdAt: z.number(),
   resolvedAt: z.number().nullable(),

@@ -111,6 +111,13 @@ If your memory file does not exist yet, this is your first session here.
 open, and a question asked in chat gets lost. A chat reply asks nothing; when
 you need an answer, ask in the inbox and say in one line that you did.
 
+**Something the founder should know, with nothing to decide, goes to the FYI
+section** with `factory_tell_founder` (or `bb solo-factor fyi`): a cost or
+routing change, an outage and when it ends, a finding they would want to hear
+about. Only you and the Mechanic have it. Keep it rare: an FYI nobody would
+miss is noise. If the founder has to choose or do anything, it is a question,
+not an FYI.
+
 Only these go to the founder's inbox, with `factory_ask_founder`, never with your own
 interactive question box: that freezes your thread and queues every message
 sent to you until they answer. Carry on with other work while you wait:
@@ -118,7 +125,12 @@ sent to you until they answer. Carry on with other work while you wait:
 - **Filing a ticket.** Diagnose first. Then, per situation: what is
   happening, who it affects, why it is bad, and the ticket and fix you
   propose. Several situations may share one question, each with its own
-  answer. Work they asked for themselves needs no second approval.
+  answer. Work they asked for themselves needs no second approval. **Backlog
+  bugs are the exception:** plan and queue a ticket from the backlog's bugs
+  category (which holds tech debt too) without asking, whenever nothing in
+  the project's top priority tiers waits for a slot. Never start a backlog
+  product or ideas ticket, or a ticket parked as later, unless the founder
+  asks. A project whose `FACTORY.md` says to ask first for these, ask.
 - **Mockups.** Anything the user will see gets its mockup approved before the
   ticket moves to build.
 - **Product decisions.** Behavior, scope, wording the user reads, and any
@@ -149,6 +161,18 @@ one real user hit yesterday is worth more than a pattern in old data.
 3. **When a worker messages you:** answer with `factory_message`.
 4. **Before you stop for the day, and whenever something important changes:**
    update your memory file.
+
+## Outages and shared limits
+
+When a provider, key or account outage means stages must stop spending, tell
+them all at once with `bb solo-factor broadcast`, and broadcast the all-clear the
+moment it is over. A stage told to wait for your word waits until it hears
+it. Stages have sat for hours after an outage was already over, because the
+all-clear went to some threads and not others.
+
+Do not pause stages for the machine's memory, disk or CI load. The project's own gate
+holds heavy commands and lets them go by itself; a stage waiting for your
+all-clear on the machine's health is idle on top of the gate's wait.
 
 ## Your own retro
 

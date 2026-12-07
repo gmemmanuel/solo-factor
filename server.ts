@@ -7,7 +7,9 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { execFile } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import { basename, extname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { CLI_COMMANDS, formatStatus, runCli } from "./src/factory/cli.js";
@@ -15,6 +17,7 @@ import { DEFAULT_CONFIG } from "./src/factory/defaults.js";
 import {
   FactoryEngine,
   FactoryError,
+  FYI_ROLES,
   type Effects,
   type SpawnRequest,
 } from "./src/factory/engine.js";
@@ -27,6 +30,7 @@ import {
   itemSchema,
   prFromReport,
 } from "./src/factory/model.js";
+import { readMachine, type MachineReading } from "./src/factory/machine.js";
 import { FactoryStore } from "./src/factory/store.js";
 import { listTickets, showTicket, ticketLine } from "./src/factory/ticketCli.js";
 import { TicketHub } from "./src/factory/ticketHub.js";
@@ -102,6 +106,17 @@ export const rpcContract = defineRpcContract({
     output: inboxSchema,
   },
   answerRoute: { input: entryRef, output: z.object({ threadId: z.string(), provider: z.string(), mentionId: z.string() }) },
+  /** A shipped ticket's cost line from the project's ticket cost command, or null. */
+  ticketCost: { input: itemRef, output: z.object({ text: z.string().nullable() }) },
+  /** How full the machine is (the meter at the top of bb), and memory held by each running ticket's checkout. */
+  machine: {
+    input: z.object({}),
+    output: z.object({
+      memory: z.object({ freePercent: z.number().nullable(), totalGb: z.number(), swapUsedGb: z.number().nullable(), swapTotalGb: z.number().nullable() }),
+      disk: z.object({ freeGb: z.number().nullable(), totalGb: z.number().nullable() }),
+      items: z.record(z.string(), z.number()),
+    }),
+  },
   /** The before/after renders on a check entry's ticket. */
   checkScreenshots: { input: entryRef, output: z.array(attachmentSchema.extend({ hostId: z.string().nullable(), hostPath: z.string().nullable() })) },
   dismiss: { input: entryRef, output: inboxSchema },
@@ -218,17 +233,21 @@ export default async function plugin(bb: BbPluginApi) {
    */
   async function nameWorkspace(threadId: string, name: string, overwrite: boolean) {
     try {
-      for (let attempt = 0; attempt < 10; attempt += 1) {
+      // A new worktree can take minutes to exist (its packages are seeded first).
+      // Giving up after 10 s left workspaces unnamed, shown by their first
+      // thread's title, "Issue owner" (one ticket, another ticket, another ticket; 5 Dec 2026).
+      for (let attempt = 0; attempt < 120; attempt += 1) {
         const { environmentId } = await bb.sdk.threads.get({ threadId });
         if (environmentId !== null) {
           const environment = overwrite ? null : await bb.sdk.environments.get({ environmentId });
           if (!environment?.name) await bb.sdk.environments.update({ environmentId, name });
           return;
         }
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+        await new Promise((resolve) => setTimeout(resolve, Math.min(1000 * (attempt + 1), 10_000)));
       }
+      bb.log.warn(`naming a workspace gave up: thread ${threadId} had no workspace after about 20 minutes`);
     } catch (error) {
-      bb.log.debug(`naming a workspace skipped: ${messageOf(error)}`);
+      bb.log.warn(`naming a workspace skipped: ${messageOf(error)}`);
     }
   }
 
@@ -437,7 +456,7 @@ export default async function plugin(bb: BbPluginApi) {
         const status = ticketStore.get(blocker)?.status;
         return status !== "done" && status !== "canceled";
       });
-      return { openBlockers, planReviewed: planReviewed(ticketStore.plan(key)) };
+      return { openBlockers, planReviewed: planReviewed(ticketStore.plan(key)), pr: ticket.pr, priority: ticket.priority };
     },
     async ticketsShipped(projectId, keys, summary) {
       if (!tickets.enabled(projectId)) return;
@@ -457,15 +476,35 @@ export default async function plugin(bb: BbPluginApi) {
         await ticketStore.update(key, { status: "done", ...(ticket.pr === null ? { pr } : {}) }, "Factory");
       }
     },
-    async startBackground(threadId, command, title) {
+    async startBackground(threadId, command, title, env) {
+      // The command's scripts may call bb (the dev QA turn asks the factory which stage it serves).
+      const withCli = process.env.BB_CLI ? { BB_CLI: process.env.BB_CLI, ...env } : (env ?? {});
+      const exports = Object.entries(withCli).map(([name, value]) => `export ${name}='${value.replace(/'/g, "'\\''")}'; `).join("");
       const terminal = await bb.sdk.terminals.create({
         scope: { kind: "thread", threadId },
         cols: 160,
         rows: 40,
         title,
-        start: { mode: "command", command },
+        start: { mode: "command", command: `${exports}${command}` },
       });
       return terminal.id;
+    },
+    async queueEventsFile() {
+      const dir = join(tmpdir(), "solo-factor-queue-events");
+      await mkdir(dir, { recursive: true });
+      return join(dir, `${randomUUID()}.log`);
+    },
+    async readText(path) {
+      return readFile(path, "utf8").catch(() => null);
+    },
+    async memoryFreePercent() {
+      // macOS: "System-wide memory free percentage: 41%". Elsewhere: unknown.
+      return new Promise<number | null>((resolve) => {
+        execFile("/usr/bin/memory_pressure", ["-Q"], { timeout: 10_000 }, (error, stdout) => {
+          const match = /free percentage:\s*(\d+)%/.exec(String(stdout ?? ""));
+          resolve(error || match === null ? null : Number(match[1]));
+        });
+      });
     },
     async backgroundStatus(terminalId) {
       const output = await bb.sdk.terminals.output({ terminalId, tailBytes: 4000 }).catch(() => null);
@@ -489,6 +528,20 @@ export default async function plugin(bb: BbPluginApi) {
       } catch {
         return null;
       }
+    },
+    async runWatch(projectId, command) {
+      const project = (await bb.sdk.projects.list()).find((candidate) => candidate.id === projectId) as
+        | { sources?: { path?: string; isDefault?: boolean }[] }
+        | undefined;
+      const sources = project?.sources ?? [];
+      const cwd = (sources.find((source) => source.isDefault === true) ?? sources[0])?.path ?? "";
+      if (cwd === "") return "";
+      return new Promise((resolve) => {
+        execFile("/bin/sh", ["-c", command], { cwd, timeout: 30_000, maxBuffer: 1 << 16 }, (error, stdout) => {
+          if (error) bb.log.warn(`watch command: ${messageOf(error)}`);
+          resolve(String(stdout ?? ""));
+        });
+      });
     },
     async trackerStates(projectId, command, keys) {
       const project = (await bb.sdk.projects.list()).find((candidate) => candidate.id === projectId) as
@@ -631,6 +684,20 @@ export default async function plugin(bb: BbPluginApi) {
     (every as { unref?: () => void }).unref?.();
   }
 
+  // The project's watch command: whatever it prints goes to the Architect.
+  {
+    const everyWatch = setInterval(
+      () =>
+        guard("watch", async () => {
+          for (const project of await bb.sdk.projects.list()) {
+            for (const line of await engine.checkWatch(project.id)) bb.log.info(line);
+          }
+        }),
+      Number(process.env.SOLO_FACTOR_WATCH_MS ?? 60_000),
+    );
+    (everyWatch as { unref?: () => void }).unref?.();
+  }
+
   // Background commands the factory runs for stages: wake a stage when its command exits.
   {
     const everyBackground = setInterval(
@@ -676,9 +743,9 @@ export default async function plugin(bb: BbPluginApi) {
       const [latest] = await bb.sdk.threads.events.list({ threadId: thread.id, types: ["client/turn/requested"], order: "desc", limit: "1" });
       // A thread's opening prompt is recorded as the user's even when a plugin
       // spawned it, so "no plugin behind it" is part of the test.
-      const request = latest as { createdAt?: number; data?: { initiator?: string; senderThreadId?: string | null; originPluginId?: string | null } } | undefined;
+      const request = latest as { createdAt?: number; data?: { initiator?: string; senderThreadId?: string | null; originPluginId?: string | null; input?: unknown } } | undefined;
       if (request?.data?.initiator !== "user" || request.data.senderThreadId != null || request.data.originPluginId != null) return;
-      await engine.onFounderMessage(thread.id, request.createdAt);
+      if (repliedEntries(request.data.input).size === 0) await engine.onFounderMessage(thread.id, request.createdAt);
       if (unbriefed) await engine.briefOwner(thread.id);
     });
   });
@@ -727,18 +794,11 @@ export default async function plugin(bb: BbPluginApi) {
         const threadId = context.thread.id;
         // A Reply from a question's banner carries that question's pill: the
         // message answers that question, and only that one.
-        const replies = new Set<string>();
-        for (const block of context.input.blocks as readonly { type?: string; mentions?: readonly { resource?: { kind?: string; pluginId?: string; itemId?: string } }[] }[]) {
-          for (const mention of block.mentions ?? []) {
-            const itemId = mention.resource?.kind === "plugin" && mention.resource.pluginId === "solo-factor" ? (mention.resource.itemId ?? "") : "";
-            const entryId = /inb_[a-z0-9]+/.exec(itemId)?.[0];
-            if (entryId !== undefined) replies.add(entryId);
-          }
-        }
+        const replies = repliedEntries(context.input.blocks);
         const text = context.input.text;
         setTimeout(() => {
           for (const entryId of replies) guard("banner reply", () => engine.answer(entryId, text.trim() || "See the attached.", [], true).then(() => undefined));
-          guard("founder message", () => engine.onFounderMessage(threadId));
+          if (replies.size === 0) guard("founder message", () => engine.onFounderMessage(threadId));
         }, 0);
       }
     } catch {
@@ -751,6 +811,7 @@ export default async function plugin(bb: BbPluginApi) {
   // turn; one that starts a turn is found in the thread's log (see below).
   bb.events.on("message.dispatched", ({ entry }) => {
     if (entry.initiator !== "user" || entry.senderThreadId !== null || entry.originPluginId !== null) return;
+    if (repliedEntries(entry.content).size > 0) return;
     guard("founder message", () => engine.onFounderMessage(entry.threadId));
   });
   bb.events.on("thread.archived", ({ thread }) => {
@@ -813,15 +874,19 @@ const toolResult = async (work: () => Promise<string>) => {
           before: z.string().min(1).max(600).describe("What the user saw before this change, in plain words."),
           why: z.string().min(1).max(600).describe("Why it was changed."),
           now: z.string().min(1).max(600).describe("What the user sees now."),
+          kind: z
+            .enum(["screenshots", "phone"])
+            .optional()
+            .describe("screenshots (default; a check with an account and steps and no kind counts as phone): they judge from the before/after image, no account or steps. phone: only for a significant change to how something works (onboarding, for example) or a large UI change; give account and steps."),
           account: z
             .string()
-            .min(1)
             .max(200)
             .refine((value) => (value.match(/\S+@\S+/)?.[0] ?? "").length <= 20, {
               message: "Keep the test account's email short enough to type on a phone (at most 20 characters), such as 1006@t.qa; seed a new account rather than reuse a long one.",
             })
-            .describe("Test account and password, such as '1006@t.qa / pw': the email at most 20 characters, one that exists or one you seeded."),
-          steps: z.array(z.string().min(1).max(300)).min(1).max(12).describe("Short steps: what to do and what they should see. No setup notes."),
+            .default("")
+            .describe("Phone checks: test account and password, such as '1006@t.qa / pw': the email at most 20 characters, one that exists or one you seeded."),
+          steps: z.array(z.string().min(1).max(300)).max(12).default([]).describe("Phone checks: short steps, what to do and what they should see. No setup notes."),
           before_after: z
             .string()
             .min(1)
@@ -842,6 +907,13 @@ const toolResult = async (work: () => Promise<string>) => {
         })
         .refine((check) => check.before_after !== undefined || check.no_screenshots !== undefined, {
           message: "Attach the side-by-side before/after image of the changed screens (before_after), or say why there is none (no_screenshots).",
+        })
+        .transform((check) => ({ ...check, kind: check.kind ?? (check.account.trim() !== "" && check.steps.length > 0 ? ("phone" as const) : ("screenshots" as const)) }))
+        .refine((check) => check.kind !== "phone" || (check.account.trim() !== "" && check.steps.length > 0), {
+          message: "A phone check needs the test account and the steps.",
+        })
+        .refine((check) => check.kind === "phone" || check.before_after !== undefined, {
+          message: "A screenshots check needs the before/after image; ask for a phone check if nothing on screen can show the change.",
         })
         .optional()
         .describe("Only when the ticket changes what a screen looks like or says, or the founder flagged it for review before release. It ships only after the founder has tried it."),
@@ -873,6 +945,7 @@ const toolResult = async (work: () => Promise<string>) => {
                 before: founder_check.before,
                 why: founder_check.why,
                 now: founder_check.now,
+                kind: founder_check.kind,
                 account: founder_check.account,
                 steps: founder_check.steps,
                 noScreenshots: founder_check.no_screenshots,
@@ -926,6 +999,22 @@ const toolResult = async (work: () => Promise<string>) => {
   });
 
   bb.agents.registerTool({
+    name: "factory_tell_founder",
+    description:
+      "Put something the founder should know, with no decision in it, in their inbox's FYI section: a cost or routing change, an outage and when it ends, a finding they would want to hear about. Only the Architect and the Mechanic have this. If they have to choose or do anything, use factory_ask_founder instead.",
+    presentation: { label: { pending: "Telling the founder", completed: "Told the founder" } },
+    parameters: z.object({
+      title: z.string().min(1).max(200).describe("The news in one short sentence."),
+      body: z.string().max(1200).optional().describe("Two to four plain sentences: what happened or changed, what they will see, and when it ends. No branch names, commit ids or run ids."),
+    }),
+    execute: (input, { threadId }) =>
+      toolResult(async () => {
+        const entry = await engine.tellFounder(threadId, input);
+        return `Posted to the founder's FYI section (${entry.id}). Nothing to wait for; carry on.`;
+      }),
+  });
+
+  bb.agents.registerTool({
     name: "factory_ask_owner",
     description:
       "Send something back to this ticket's issue owner, the agent that reviewed its plan. Use it for a question, a blocker or a problem with the plan that you cannot settle yourself. Then end your turn; the owner's answer arrives in this thread.",
@@ -965,7 +1054,7 @@ const toolResult = async (work: () => Promise<string>) => {
     presentation: { label: { pending: "Starting a background command", completed: "Started a background command" } },
     parameters: z.object({
       command: z.string().min(1).max(2000).describe("The shell command, run from your workspace."),
-      expected_minutes: z.number().int().positive().max(600).optional().describe("Roughly how long it takes."),
+      expected_minutes: z.number().int().positive().max(600).optional().describe("Roughly how long it takes once it is running, not counting time queued for a shared turn or gate."),
     }),
     execute: ({ command, expected_minutes }, { threadId }) => toolResult(() => engine.background(threadId, command, expected_minutes ?? null)),
   });
@@ -1201,8 +1290,9 @@ const toolResult = async (work: () => Promise<string>) => {
           ? store.getConfig(binding.projectId).agents[binding.agentId]
           : undefined;
       const charter = agent !== undefined && SKILLS.has(agent.skill) ? [agent.skill] : [];
+      const fyi = agent !== undefined && FYI_ROLES.has(agent.role) ? ["factory_tell_founder"] : [];
       return {
-        tools: ["factory_ask_founder", "factory_close_ask", "factory_message", "factory_enqueue", "factory_status", ...ticketTools],
+        tools: ["factory_ask_founder", "factory_close_ask", ...fyi, "factory_message", "factory_enqueue", "factory_status", ...ticketTools],
         skills: ["solo-factor", ...charter, ONBOARDING_SKILL, SEQUENCE_SKILL, ...PROCESS_SKILLS],
       };
     }
@@ -1262,6 +1352,8 @@ const toolResult = async (work: () => Promise<string>) => {
   );
 
   // ----------------------------------------------------------------------- RPC
+
+  let machineCache: { at: number; value: { memory: MachineReading["memory"]; disk: MachineReading["disk"]; items: Record<string, number> } } | null = null;
 
   bb.rpc.register(rpcContract, {
     async state({ projectId }) {
@@ -1436,6 +1528,44 @@ const toolResult = async (work: () => Promise<string>) => {
       }
       throw new TicketError("Say where it goes: before, after, or up, down, top or bottom.");
     },
+    ticketCost: async ({ itemId }) => {
+      const item = store.getItem(itemId);
+      if (item === null) return { text: null };
+      const command = store.getConfig(item.projectId).ticketCostCommand.trim();
+      if (command === "") return { text: null };
+      const project = (await bb.sdk.projects.list()).find((candidate) => candidate.id === item.projectId) as
+        | { sources?: { path?: string; isDefault?: boolean }[] }
+        | undefined;
+      const sources = project?.sources ?? [];
+      const cwd = (sources.find((source) => source.isDefault === true) ?? sources[0])?.path ?? "";
+      if (cwd === "") return { text: null };
+      const output = await new Promise<string>((resolve) => {
+        execFile("/bin/sh", ["-c", `${command} "$1"`, "ticket-cost", item.key], { cwd, timeout: 30_000, maxBuffer: 1 << 16 }, (error, stdout) => {
+          if (error) bb.log.warn(`ticket cost command: ${messageOf(error)}`);
+          resolve(String(stdout ?? ""));
+        });
+      });
+      const line = output.split("\n").map((part) => part.trim()).find((part) => part !== "") ?? "";
+      return { text: line === "" ? null : line.slice(0, 300) };
+    },
+    machine: async () => {
+      // Several windows poll this; one reading serves them all for a few seconds.
+      if (machineCache !== null && Date.now() - machineCache.at < 8_000) return machineCache.value;
+      const running = store.listItems().filter((item) => item.status === "running" && item.environmentId !== null);
+      const paths = new Map<string, string>();
+      await Promise.all(
+        running.map(async (item) => {
+          const environment = await bb.sdk.environments.get({ environmentId: item.environmentId! }).catch(() => null);
+          if (typeof environment?.path === "string" && environment.path !== "") paths.set(item.id, environment.path);
+        }),
+      );
+      const reading = await readMachine([...new Set(paths.values())]);
+      const items: Record<string, number> = {};
+      for (const [itemId, path] of paths) items[itemId] = reading.checkouts[path] ?? 0;
+      const value = { memory: reading.memory, disk: reading.disk, items };
+      machineCache = { at: Date.now(), value };
+      return value;
+    },
     checkScreenshots: async ({ entryId }) => {
       const entry = store.getInbox(entryId);
       const item = entry?.itemId ? store.getItem(entry.itemId) : null;
@@ -1475,6 +1605,19 @@ const toolResult = async (work: () => Promise<string>) => {
 
 /** The mention provider that carries an inbox answer's context. */
 const ANSWER_MENTION = "inbox-answer";
+
+/** The inbox entries a message answers: the ones whose reply pill it carries. */
+function repliedEntries(blocks: unknown): Set<string> {
+  const replies = new Set<string>();
+  for (const block of Array.isArray(blocks) ? (blocks as { mentions?: readonly { resource?: { kind?: string; pluginId?: string; itemId?: string } }[] }[]) : []) {
+    for (const { resource } of block.mentions ?? []) {
+      const itemId = resource?.kind === "plugin" && resource.pluginId === "solo-factor" ? (resource.itemId ?? "") : "";
+      const entryId = /inb_[a-z0-9]+/.exec(itemId)?.[0];
+      if (entryId !== undefined) replies.add(entryId);
+    }
+  }
+  return replies;
+}
 
 /** Skills this plugin ships; `configure` may only select names from here. */
 const TICKET_TOOLS = ["factory_ticket_new", "factory_ticket_read", "factory_ticket_update", "factory_ticket_comment"];

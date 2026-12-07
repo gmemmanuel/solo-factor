@@ -26,6 +26,7 @@ import { BacklogBoard, DoneView, useTicketPanel, useTickets } from "./src/app/ti
 import { NewTicketPanel } from "./src/app/newTicket";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { boardBadge } from "@/lib/board-badge";
 
 const CHANGED = "factory-changed";
 const PROJECT_KEY = "solo-factor.factory.project";
@@ -216,6 +217,96 @@ function RunWatch() {
     };
   }, [sdk]);
   return null;
+}
+
+// ------------------------------------------------------------- machine meter
+
+type MachineState = { memory: { freePercent: number | null; totalGb: number; swapUsedGb: number | null; swapTotalGb: number | null }; disk: { freeGb: number | null; totalGb: number | null }; items: Record<string, number> };
+let machine: MachineState | null = null;
+const machineListeners = new Set<() => void>();
+function useMachine(): MachineState | null {
+  return useSyncExternalStore(
+    (listener) => {
+      machineListeners.add(listener);
+      return () => machineListeners.delete(listener);
+    },
+    () => machine,
+  );
+}
+
+const gb = (value: number) => (value >= 100 ? value.toFixed(0) : value.toFixed(1));
+type Level = "ok" | "low" | "critical";
+const LEVEL_STYLE: Record<Level, string> = {
+  ok: "text-muted-foreground",
+  low: "text-amber-600 dark:text-amber-400",
+  critical: "text-red-600 dark:text-red-400",
+};
+/** Thresholds match the CI gate (25% free memory) and the Cleaner's 5 GB disk floor; amber disk under 10 GB. */
+function memoryLevel(freePercent: number | null): Level {
+  if (freePercent === null) return "ok";
+  return freePercent < 10 ? "critical" : freePercent < 25 ? "low" : "ok";
+}
+function diskLevel(freeGb: number | null): Level {
+  if (freeGb === null) return "ok";
+  return freeGb < 5 ? "critical" : freeGb < 10 ? "low" : "ok";
+}
+
+/** Memory and disk centred in the header bar of every bb window (the bar is 50px tall). Also feeds the memory line on running cards. */
+function MachineMeter() {
+  const rpc = useRpc<typeof rpcContract>();
+  const state = useMachine();
+  useEffect(() => {
+    let stopped = false;
+    const poll = () => {
+      if (document.visibilityState !== "visible") return;
+      rpc.call("machine", {}).then(
+        (value) => {
+          if (stopped) return;
+          machine = value;
+          for (const listener of machineListeners) listener();
+        },
+        () => undefined,
+      );
+    };
+    poll();
+    const timer = setInterval(poll, 15_000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [rpc]);
+  if (state === null) return null;
+  const { memory, disk } = state;
+  const usedGb = memory.freePercent === null ? null : (memory.totalGb * (100 - memory.freePercent)) / 100;
+  const swap = memory.swapUsedGb === null || memory.swapUsedGb < 0.05 ? "" : ` · swap ${gb(memory.swapUsedGb)} GB`;
+  const title = [
+    usedGb === null ? null : `Memory: ${gb(usedGb)} of ${gb(memory.totalGb)} GB in use (${memory.freePercent}% free)`,
+    memory.swapUsedGb === null ? null : `Swap: ${gb(memory.swapUsedGb)} of ${gb(memory.swapTotalGb ?? 0)} GB`,
+    disk.freeGb === null ? null : `Disk: ${gb(disk.freeGb)} GB free of ${gb(disk.totalGb ?? 0)} GB`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return (
+    <div
+      className="pointer-events-auto fixed left-1/2 top-[25px] z-50 hidden -translate-x-1/2 -translate-y-1/2 items-center gap-2 rounded-full border bg-background/90 px-2.5 py-0.5 text-[11px] tabular-nums shadow-sm backdrop-blur md:flex"
+      title={title}
+      data-testid="machine-meter"
+    >
+      {memory.freePercent === null ? null : (
+        <span className={LEVEL_STYLE[memoryLevel(memory.freePercent)]} data-testid="machine-memory">
+          Memory {memory.freePercent}% free{swap}
+        </span>
+      )}
+      {disk.freeGb === null || memory.freePercent === null ? null : <span className="text-muted-foreground/60">·</span>}
+      {disk.freeGb === null ? null : (
+        <span className={LEVEL_STYLE[diskLevel(disk.freeGb)]} data-testid="machine-disk">
+          Disk {gb(disk.freeGb)} GB free
+        </span>
+      )}
+    </div>
+  );
 }
 
 /** The Run terminals that are up in the workspace this thread belongs to. */
@@ -601,6 +692,7 @@ const KIND_LABEL: Record<InboxEntry["kind"], string> = {
   check: "Not released yet",
   test: "Released",
   todo: "To do",
+  fyi: "FYI",
 };
 
 /**
@@ -614,6 +706,11 @@ const COLUMNS: { id: string; title: string; empty: string; kinds: InboxEntry["ki
   { id: "qa", title: "Founder QA", empty: "Nothing to try.", kinds: ["check", "test", "todo"] },
 ];
 
+/** Things worth knowing with nothing to decide, from the Architect and the Mechanic; below the two columns, and not counted as waiting. */
+const FYI_COLUMN = { id: "fyi", title: "FYI", empty: "Nothing new.", kinds: ["fyi"] as InboxEntry["kind"][] };
+const SECTIONS = [...COLUMNS, FYI_COLUMN];
+const waiting = (inbox: InboxEntry[]) => inbox.filter((entry) => entry.kind !== "fyi").length;
+
 const ACCENT: Record<InboxEntry["kind"], string> = {
   question: "border-l-sky-500",
   interaction: "border-l-sky-500",
@@ -623,6 +720,7 @@ const ACCENT: Record<InboxEntry["kind"], string> = {
   stalled: "border-l-red-500",
   failed: "border-l-red-500",
   blocked: "border-l-red-500",
+  fyi: "border-l-muted-foreground/40",
 };
 
 function ago(time: number): string {
@@ -897,7 +995,7 @@ function InboxCard({ entry, rpc, run }: { entry: InboxEntry; rpc: Rpc; run: (wor
               onChange={(event) => setAnswer(event.target.value)}
               onKeyDown={onKeyDown}
               onPaste={onPaste}
-              placeholder={entry.kind === "question" ? "Your decision" : entry.kind === "test" ? "Anything wrong? (goes to the builder)" : entry.kind === "todo" ? "Done? Add anything the agent should know" : entry.kind === "check" ? "What to change (sends it back to the builder)" : "Tell the agent what to do"}
+              placeholder={entry.kind === "fyi" ? "Reply (goes to the agent)" : entry.kind === "question" ? "Your decision" : entry.kind === "test" ? "Anything wrong? (goes to the builder)" : entry.kind === "todo" ? "Done? Add anything the agent should know" : entry.kind === "check" ? "What to change (sends it back to the builder)" : "Tell the agent what to do"}
               aria-label={`Answer ${entry.from}`}
               data-testid="inbox-reply"
               className="min-h-10 w-full basis-full resize-none rounded-md border border-input bg-transparent px-3 py-2 text-base shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 sm:min-h-9 sm:text-sm"
@@ -951,7 +1049,7 @@ function InboxCard({ entry, rpc, run }: { entry: InboxEntry; rpc: Rpc; run: (wor
           </>
         )}
         <Button type="button" size="sm" variant="ghost" className="h-10 text-muted-foreground sm:h-8" data-testid="inbox-dismiss" onClick={() => run(rpc.call("dismiss", { entryId: entry.id }))}>
-          Dismiss
+          {entry.kind === "fyi" ? "Got it" : "Dismiss"}
         </Button>
         {entry.kind === "check" && untested === null ? (
           // Shipping takes two presses, so a stray click cannot release anything.
@@ -1059,6 +1157,17 @@ const STATUS_LABEL: Record<Item["status"], string> = {
   cancelled: "Cancelled",
 };
 
+/** Memory held by the processes working in a running ticket's checkout. */
+function CheckoutMemory({ itemId }: { itemId: string }) {
+  const value = useMachine()?.items[itemId];
+  if (value === undefined || value < 0.05) return null;
+  return (
+    <p className="text-xs text-muted-foreground tabular-nums" data-testid="checkout-memory">
+      Memory {gb(value)} GB
+    </p>
+  );
+}
+
 function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false, draggable = false, onShowNote, onOpenTicket }: { item: Item; config: Config; rpc: Rpc; run: (work: Promise<unknown>) => void; canMoveUp?: boolean; canMoveDown?: boolean; draggable?: boolean; onShowNote?: (item: Item) => void; onOpenTicket?: (key: string) => void }) {
   const navigate = useBbNavigate();
   const [dropTarget, setDropTarget] = useState(false);
@@ -1152,6 +1261,7 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
           Waiting on {waitingFor.join(", ")}
         </p>
       )}
+      {item.status !== "running" ? null : <CheckoutMemory itemId={item.id} />}
       {item.status !== "running" || !item.waitingNote ? null : (
         <p className="text-xs text-muted-foreground" data-testid="stage-waiting">
           Waiting: {item.waitingNote}
@@ -1177,7 +1287,16 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
             </button>
           </div>
         ) : null
-      ) : threadId === undefined ? null : (
+      ) : threadId === undefined ? (
+        // A ticket merged in another ticket's thread has none of its own .
+        item.status === "done" ? (
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" size="sm" className="ml-auto h-7 px-2 text-muted-foreground" data-testid="archive-done" onClick={() => run(rpc.call("archiveDone", { itemId: item.id }))}>
+              Archive
+            </Button>
+          </div>
+        ) : null
+      ) : (
         <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" className="h-7 px-2" onClick={() => openThreadOrAgent(navigate, threadId)}>
             Open thread
@@ -1208,6 +1327,19 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
 /** What a merged ticket changed, written by its last review, in a panel at the right. */
 function ChangeNotePanel({ item, onClose, anchor }: { item: Item; onClose: () => void; anchor: HTMLElement | null }) {
   const note = item.changeNote!;
+  // The ticket's cost, from the project's ticket cost command (for example what it cost to build and test).
+  const rpc = useRpc<typeof rpcContract>();
+  const [cost, setCost] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    setCost(null);
+    rpc.call("ticketCost", { itemId: item.id }).then((result) => {
+      if (live) setCost(result.text);
+    }, () => undefined);
+    return () => {
+      live = false;
+    };
+  }, [rpc, item.id]);
   // Start below bb's page header, which sits above the plugin's page: pinned
   // to the window's top, the header's rule cut through the title.
   const [top, setTop] = useState(0);
@@ -1254,6 +1386,12 @@ function ChangeNotePanel({ item, onClose, anchor }: { item: Item; onClose: () =>
       {section("Before", note.before)}
       {section("After", note.after)}
       {section("Why", note.why)}
+      {cost === null ? null : (
+        <section className="space-y-1" data-testid="change-note-cost">
+          <h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Cost</h3>
+          <p className="text-sm">{cost}</p>
+        </section>
+      )}
       <p className="mt-auto text-xs text-muted-foreground">
         Written by {note.by} on {new Date(note.at).toLocaleDateString(undefined, { day: "numeric", month: "long" })}.
       </p>
@@ -1683,7 +1821,7 @@ function InboxPage() {
   const order = useRef<string[]>([]);
   const appPanel = experimental_useAppPanel();
   const pluginId = experimental_usePluginId();
-  const ids = state === null ? null : COLUMNS.flatMap((column) => state.inbox.filter((entry) => column.kinds.includes(entry.kind)).map((entry) => entry.id));
+  const ids = state === null ? null : SECTIONS.flatMap((column) => state.inbox.filter((entry) => column.kinds.includes(entry.kind)).map((entry) => entry.id));
   useEffect(() => {
     if (ids === null) return;
     if (openId !== null && !ids.includes(openId)) {
@@ -1719,12 +1857,13 @@ function InboxPage() {
     <div className="flex h-full min-h-0 flex-1">
       {ticketPanel.panel}
       <div className={cn("min-w-0 flex-1", open !== null && "hidden lg:block")}>
-        <Page title="Inbox" width={open === null ? "max-w-5xl" : "max-w-xl"} error={error} aside={<span className="text-sm text-muted-foreground">{state.inbox.length === 0 ? "Nothing needs you" : `${state.inbox.length} waiting`}</span>}>
+        <Page title="Inbox" width={open === null ? "max-w-5xl" : "max-w-xl"} error={error} aside={<span className="text-sm text-muted-foreground">{waiting(state.inbox) === 0 ? "Nothing needs you" : `${waiting(state.inbox)} waiting`}</span>}>
           <div className={cn("grid gap-6", open === null && "lg:grid-cols-2")}>
-            {COLUMNS.map((column) => {
+            {SECTIONS.map((column) => {
               const entries = state.inbox.filter((entry) => column.kinds.includes(entry.kind));
+              if (column.id === "fyi" && entries.length === 0) return null;
               return (
-                <section key={column.id} className="space-y-2" data-testid={`inbox-column-${column.id}`}>
+                <section key={column.id} className={cn("space-y-2", column.id === "fyi" && open === null && "lg:col-span-2")} data-testid={`inbox-column-${column.id}`}>
                   <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                     {column.title}
                     {entries.length === 0 ? null : <span className="rounded-full bg-secondary px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-secondary-foreground">{entries.length}</span>}
@@ -2229,19 +2368,18 @@ function useAgentsBadge() {
   return working === 0 ? null : { label: `${working} agent${working === 1 ? "" : "s"} working` };
 }
 
-/** A green dot on Swimlanes while tickets are moving through their stages. */
 function useSwimlanesBadge() {
   const rpc = useRpc<typeof rpcContract>();
-  const [moving, setMoving] = useState(0);
+  const [items, setItems] = useState<{ status: string }[]>([]);
   const refetch = useCallback(() => {
     rpc.call("state", { projectId: typeof localStorage === "undefined" ? null : localStorage.getItem(PROJECT_KEY) }).then(
-      (state) => setMoving(state.items.filter((item) => item.status === "running").length),
+      (state) => setItems(state.items.map((item) => ({ status: item.status }))),
       () => undefined,
     );
   }, [rpc]);
   useEffect(refetch, [refetch]);
   useRealtime(CHANGED, refetch);
-  return moving === 0 ? null : { label: `${moving} ticket${moving === 1 ? "" : "s"} moving` };
+  return boardBadge(items);
 }
 
 /**
@@ -2279,7 +2417,7 @@ function useInboxBadge() {
   const [count, setCount] = useState(0);
   const refetch = useCallback(() => {
     rpc.call("state", { projectId: null }).then(
-      (state) => setCount(state.inbox.length),
+      (state) => setCount(waiting(state.inbox)),
       () => undefined,
     );
   }, [rpc]);
@@ -2293,7 +2431,7 @@ function useInboxBadge() {
  * answers, so ours wrap instead and show the whole question (founder).
  */
 const REPLY_PILL_CSS = `
-/* bb draws badge dots in grey or amber only; working and moving are green. */
+/* bb draws badges in grey or amber only; working and moving are green, dot or count. */
 button[aria-label^="Board,"][aria-label$=" moving"] [data-nav-rail-badge] span,
 button[aria-label^="Board,"][aria-label$=" moving"] [data-nav-rail-badge]:empty,
 button[aria-label^="Agents,"][aria-label$=" working"] [data-nav-rail-badge] span,
@@ -2306,19 +2444,21 @@ function ReplyPillStyle() {
 }
 
 /**
- * Check images open in bb's file panel with this viewer: it fits the panel's
- * width, then zooms in place (the + and − buttons, pinch or Ctrl/⌘-scroll
+ * Check images open in bb's file panel with this viewer: it opens at the
+ * panel's width, then zooms in place (the + and − buttons, pinch or Ctrl/⌘-scroll
  * around the pointer, double-click) and pans by dragging. bb's own preview only
  * opens a lightbox that shrinks a tall sheet to fit (founder).
  */
 const IMAGE_VIEWER_ID = "check-image";
 const ZOOM_STEPS = [1, 1.5, 2, 3, 4, 6, 8];
+/** Opens at fit-to-width: a sheet is one before/after pair per row, two phones wide (founder). */
+const DEFAULT_ZOOM = 1;
 
 function ImageViewer({ path, source }: PluginFileOpenerProps) {
   const sdk = useSdk();
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
-  const [scale, setScale] = useState(1);
+  const [scale, setScale] = useState(DEFAULT_ZOOM);
   const box = useRef<HTMLDivElement | null>(null);
   const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
   useEffect(() => {
@@ -2387,8 +2527,8 @@ function ImageViewer({ path, source }: PluginFileOpenerProps) {
   if (failed) return <div className="p-4 text-sm text-muted-foreground">This image could not be opened.</div>;
   if (url === null) return <div className="p-4 text-sm text-muted-foreground">Loading…</div>;
   return (
-    <div className="relative flex h-full min-h-0 flex-col" data-testid="check-image-viewer">
-      <div className="absolute right-3 top-3 z-10 flex items-center gap-1 rounded-md border border-border bg-background/90 p-1 shadow-sm">
+    <div className="flex h-full min-h-0 flex-col" data-testid="check-image-viewer">
+      <div className="flex shrink-0 items-center justify-end gap-1 border-b border-border px-2 py-1" data-testid="check-image-controls">
         <Button type="button" size="sm" variant="ghost" className="h-7 w-7 p-0" aria-label="Zoom out" disabled={scale <= 1} onClick={() => step(-1)}>−</Button>
         <span className="w-12 text-center text-xs tabular-nums text-muted-foreground" data-testid="check-image-zoom">{Math.round(scale * 100)}%</span>
         <Button type="button" size="sm" variant="ghost" className="h-7 w-7 p-0" aria-label="Zoom in" disabled={scale >= 8} onClick={() => step(1)}>+</Button>
@@ -2426,6 +2566,7 @@ export default definePluginApp((app) => {
   app.slots.experimental_appOverlay({ id: "reply-pill-style", component: ReplyPillStyle });
   app.slots.experimental_appOverlay({ id: "inbox-chime", component: InboxChime });
   app.slots.experimental_appOverlay({ id: "run-watch", component: RunWatch });
+  app.slots.experimental_appOverlay({ id: "machine-meter", component: MachineMeter });
   app.slots.experimental_appOverlay({ id: "draft-handoff", component: DraftHandoff });
   app.slots.experimental_appOverlay({ id: "founder-send", component: FounderSendHost });
   app.slots.experimental_appOverlay({ id: "agent-thread-index", component: AgentThreadIndex });

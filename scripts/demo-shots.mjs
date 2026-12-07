@@ -144,9 +144,9 @@ await until(() => ticket("APP-209")?.status === "done");
 for (const key of ["APP-216", "APP-214", "APP-218", "APP-211"]) fx(["ticket", "block", key, "--by", "APP-212"]);
 const queued = (key, title, pipeline, tier) => ({ key, title, pipeline, tier, waitingOn: ["APP-212"] });
 bb(["solo-factor", "sync", JSON.stringify({ lanes: [
-  { name: "Checkout", items: [{ key: "APP-212", title: "Coupon applies twice", pipeline: "reviewed" }, queued("APP-216", "Gift cards at checkout", "planned", 2)] },
-  { name: "Search", items: [queued("APP-214", "Recent searches", "planned", 1), queued("APP-218", "Search by SKU", "planned", 1)] },
-  { name: "Maintenance", items: [queued("APP-211", "Analytics SDK update", "planned", 1)] },
+  { name: "Checkout", items: [{ key: "APP-212", title: "Coupon applies twice", pipeline: "reviewed" }, queued("APP-216", "Gift cards at checkout", "reviewed", 2)] },
+  { name: "Search", items: [queued("APP-214", "Recent searches", "reviewed", 1), queued("APP-218", "Search by SKU", "reviewed", 1)] },
+  { name: "Maintenance", items: [queued("APP-211", "Analytics SDK update", "reviewed", 1)] },
 ] }), "--project", project]);
 for (const entry of status().inbox) if (entry.kind !== "check") { try { fx(["close", entry.id]); } catch { /* closed */ } }
 

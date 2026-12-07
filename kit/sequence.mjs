@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 // Swimlanes: which tickets can be built side by side, and which must wait.
 //
+// A lane groups tickets by the area they touch. It does not limit them: the
+// factory starts every ticket whose waits are clear, highest priority first,
+// while the machine has memory. What keeps two colliding tickets apart is a
+// wait, and this script works the waits out: a ticket waits for its open
+// blockers, and for any earlier ticket that touches a file it touches, unless
+// the Architect has judged that pair independent.
+//
 // The split of work is deliberate. Scripts collect the evidence (open tickets
 // and what blocks them, each plan's declared files, what in-flight branches
 // really changed) and enforce the rules. The Architect makes the
@@ -203,7 +210,7 @@ export function validate({ board, schedule, previous = null, maxLanes = 4, ignor
     check(firstLater < 0 || steps.slice(firstLater).every((step) => step === 'later'), `Lane "${lane.name}": a parked ticket sits ahead of one that is not parked.`);
   }
 
-  // A total order (slot in lane, then lane) decides who waits when two lanes meet. It cannot cycle.
+  // A total order (slot in lane, then lane) decides who waits when two tickets meet. It cannot cycle.
   const rank = (key) => { const where = place.get(key); return where.position * 1000 + where.laneIndex; };
   const waits = new Map([...place.keys()].map((key) => [key, new Set()]));
 
@@ -218,7 +225,8 @@ export function validate({ board, schedule, previous = null, maxLanes = 4, ignor
       const mine = place.get(ticket.key);
       const theirs = place.get(blocker);
       if (mine.lane === theirs.lane) check(theirs.position < mine.position, `${ticket.key} is blocked by ${blocker} but sits ahead of it in lane "${mine.lane}".`);
-      else waits.get(ticket.key).add(blocker);
+      // A lane groups work by area; it does not hold a ticket back. The wait does.
+      waits.get(ticket.key).add(blocker);
     }
   }
 
@@ -232,7 +240,6 @@ export function validate({ board, schedule, previous = null, maxLanes = 4, ignor
   const liveKeys = new Set(live.map((pair) => [pair.a, pair.b].sort().join('|')));
   for (const key of waived.keys()) check(liveKeys.has(key), `coordinate ${key.replace('|', '/')}: these tickets no longer share a file. Remove the entry.`);
   for (const pair of live) {
-    if (place.get(pair.a).lane === place.get(pair.b).lane) continue;
     const judged = waived.get([pair.a, pair.b].sort().join('|'));
     const unjudged = pair.files.filter((file) => !judged?.has(file));
     if (unjudged.length === 0) continue;

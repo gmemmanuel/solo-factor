@@ -11,7 +11,8 @@ there is to decide and where each kind of change belongs.
 | A command, a path, a rule about your project | `FACTORY.md` in your repository | one project |
 | Which model plays a role, or its fallback | the Factory settings page, or `bb solo-factor role` | one project |
 | Which skill a stage uses | `bb solo-factor stage <stage> --prompt …` and the "Stage skills" table in `FACTORY.md` | one project |
-| How many tickets run at once, the ticket link | the Factory settings page | one project |
+| How much runs at once (the stage cap, the free-memory floor) | `bb solo-factor config`, the Factory settings page | one project |
+| A ticket's cost line, a stall watcher | `bb solo-factor config --ticket-cost-command …`, `--watch-command …` | one project |
 | A script's setting (planning repository, base branch, CI check, lane limit) | `factory.config.json` in your repository | one project |
 | Where tickets live, the key prefix, backlog categories | `bb solo-factor tickets-config`, the Factory settings page | one project |
 | What a script enforces | `scripts/factory/` in your repository; or `kit/` in your clone, then reinstall | one project; or all |
@@ -51,8 +52,16 @@ The Mechanic asks these during onboarding and recommends an answer for each.
    product's history.
 7. **Standing agents.** Start with the Architect and the Mechanic. Each one
    you add is a thread that will ask for your attention.
-8. **Concurrency.** Your attention is the limit. Start at two or three
-   tickets in flight.
+8. **Concurrency.** The factory starts every ticket whose waits are clear,
+   highest priority first, while the machine has memory free, up to a cap
+   on working stages. Start with a low cap (three or four): at first your
+   attention is the limit. `bb solo-factor config --max-running-stages <n>`
+   and `--min-free-memory <percent>` set both.
+9. **What a ticket cost, and what is stuck.** Two optional project commands:
+   a cost command whose first line is shown on a shipped ticket's change
+   note, and a watch command, run every minute, whose new lines reach the
+   Architect (for a stall nobody is looking at). The factory supplies the
+   slot; what they measure is yours.
 
 ## Using your own skills for a stage
 

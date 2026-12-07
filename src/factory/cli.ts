@@ -18,12 +18,14 @@ export const CLI_COMMANDS = [
   { name: "move", summary: "Move a ticket to a lane and slot", usage: "bb solo-factor move <key> --lane <name> [--position <n>]" },
   { name: "advance", summary: "Send a ticket on to its next stage", usage: "bb solo-factor advance <key> [--summary <text>]" },
   { name: "cancel", summary: "Take a ticket out of the factory", usage: "bb solo-factor cancel <key>" },
+  { name: "wait-set", summary: "Replace what a queued ticket waits on before its build; no --on clears its waits", usage: "bb solo-factor wait-set <KEY> [--on <KEY>]..." },
   { name: "return", summary: "Move a ticket back to an earlier stage's existing thread, starting nothing; its review runs again after", usage: "bb solo-factor return <KEY> --stage <stage>" },
   { name: "rereview", summary: "Send a ticket back to its last review, in a fresh thread, because its work changed after review", usage: "bb solo-factor rereview <key>" },
   { name: "archive", summary: "Archive a merged ticket's workspace and take it off the board (the Done card's Archive button)", usage: "bb solo-factor archive <key>" },
   { name: "done", summary: "Report this thread's stage (same as factory_stage_done)", usage: "bb solo-factor done --outcome complete|changes_requested|blocked --summary <text> [--founder-check <text> [--screenshot <path>]...] [--before <text> --after <text> --why <text>] [--no-founder-check <reason>] [--rereview]" },
   { name: "reopen-check", summary: "Put a ticket back at the founder gate with its check in the inbox; --void withdraws an approval that no longer counts", usage: "bb solo-factor reopen-check <KEY> [--approved | --void]" },
   { name: "check-images", summary: "Put the side-by-side before/after image on a check waiting for the founder (same as factory_check_images)", usage: "bb solo-factor check-images --before-after <path> [--screenshot <path>]… [--key <KEY>]" },
+  { name: "fyi", summary: "Tell the founder something with no decision in it (Architect and Mechanic only; same as factory_tell_founder)", usage: "bb solo-factor fyi <title…> [--context <text>]" },
   { name: "ask", summary: "Ask the founder (same as factory_ask_founder)", usage: "bb solo-factor ask <question…> [--context <text>] [--option <text>]… [--recommend <text>] [--todo|--testing] [--account <text>] [--step <text>]…" },
   { name: "ask-owner", summary: "Send something back to this ticket's issue owner (same as factory_ask_owner)", usage: "bb solo-factor ask-owner <handoff…>" },
   { name: "follow-up", summary: "Issue owner: continue a shipped ticket under a new one, in the same workspace (same as factory_follow_up)", usage: "bb solo-factor follow-up <key> <title…> --handoff <text>" },
@@ -33,6 +35,7 @@ export const CLI_COMMANDS = [
   { name: "wait", summary: "Stage thread: mark the stage as waiting on another agent (same as factory_wait)", usage: "bb solo-factor wait <what you are waiting for…>" },
   { name: "note", summary: "Issue owner: replace the ticket note (same as factory_ticket_note)", usage: "bb solo-factor note <text…>" },
   { name: "message", summary: "Message an agent or a ticket's thread", usage: "bb solo-factor message <agent|KEY|KEY:stage> <text…>" },
+  { name: "broadcast", summary: "Tell every running ticket stage (ship included) at once, e.g. a changed rule; --agents adds the standing agents", usage: "bb solo-factor broadcast <text…> [--agents]" },
   { name: "close", summary: "Standing agent: close one of your own inbox questions once it is settled (same as factory_close_ask)", usage: "bb solo-factor close <entry-id>" },
   { name: "inbox", summary: "List open founder decisions", usage: "bb solo-factor inbox [--json]" },
   { name: "background", summary: "Stage thread: run a long command in a factory terminal that outlives your turn; you get a message when it exits (same as factory_background)", usage: "bb solo-factor background <command…> [--minutes N]" },
@@ -46,7 +49,7 @@ export const CLI_COMMANDS = [
   { name: "prompt", summary: "Send a standing agent a prompt, starting it if needed (for automations)", usage: "bb solo-factor prompt <agent-id> <text…> [--project <id>]" },
   { name: "quota", summary: "Inspect quota waits or wake Claude work after a manual account switch", usage: "bb solo-factor quota status|wake-claude [--project <id>] [--json]" },
   { name: "role", summary: "Set which model plays a role", usage: "bb solo-factor role <role> [--provider <id>] [--model <id>] [--reasoning <level>] [--permission accept-edits|auto|full] [--fallback-provider <id>] [--fallback-model <id>] [--fallback-reasoning <level>] [--when-exhausted ask|wait] [--project <id>]" },
-  { name: "config", summary: "Print the factory configuration", usage: "bb solo-factor config [--check-verify-command <cmd>] [--project <id>]" },
+  { name: "config", summary: "Print the factory configuration", usage: "bb solo-factor config [--check-verify-command <cmd>] [--max-running-stages <n>] [--min-free-memory <percent>] [--ticket-cost-command <cmd>] [--watch-command <cmd>] [--project <id>]" },
   { name: "ticket", summary: "The project's tickets: file, read, change, order and note them (the files in its tickets folder)", usage: "bb solo-factor ticket new|show|list|set|block|unblock|rank|note|import …   # bb solo-factor ticket help" },
   { name: "tickets-config", summary: "Set where the project's tickets live and how they are committed", usage: "bb solo-factor tickets-config [--path <tickets folder>] [--sync-command <cmd>] [--prefix <KEY prefix>] [--project <id>]" },
   { name: "tier", summary: "Record a ticket's implementer tier and builder from its plan", usage: "bb solo-factor tier <key> [--tier 1|2|3] [--builder ui|fullstack]" },
@@ -58,7 +61,7 @@ interface Parsed {
   flags: Map<string, string[]>;
 }
 
-const BOOLEAN_FLAGS = new Set(["json", "rereview", "help", "testing", "todo", "approved", "top", "bottom", "dry-run", "all", "untested", "void", "alone", "owner"]);
+const BOOLEAN_FLAGS = new Set(["agents", "json", "rereview", "help", "testing", "todo", "approved", "top", "bottom", "dry-run", "all", "untested", "void", "alone", "owner"]);
 
 function parse(argv: string[]): Parsed {
   const positionals: string[] = [];
@@ -236,6 +239,10 @@ export async function runCli(
         const moved = await engine.advance(itemByKey(rest[0]).id, flag("summary"));
         return ok(moved, `${moved.key} advanced (${moved.status}).`);
       }
+      case "wait-set": {
+        const updated = await engine.setWaits(itemByKey(rest[0]).id, flags.get("on") ?? []);
+        return ok(updated, updated.waitingOn.length === 0 ? `${updated.key} waits on nothing before its build.` : `${updated.key}'s build waits on ${updated.waitingOn.join(", ")}.`);
+      }
       case "cancel": {
         const cancelled = await engine.cancel(itemByKey(rest[0]).id);
         return ok(cancelled, `${cancelled.key} cancelled.`);
@@ -298,6 +305,11 @@ export async function runCli(
         });
         return ok(entry, entry.id === "" ? "Sent to this ticket's issue owner. The reply will arrive in this thread. End your turn." : `Asked (${entry.id}). The answer will arrive in the thread it concerns. End your turn.`);
       }
+      case "fyi": {
+        if (rest.length === 0) break;
+        const entry = await engine.tellFounder(thread(), { title: rest.join(" "), body: flag("context") });
+        return ok(entry, `Posted to the founder's FYI section (${entry.id}).`);
+      }
       case "ask-owner": {
         if (rest.length === 0) break;
         const text = await engine.askOwner(thread(), rest.join(" "));
@@ -332,6 +344,10 @@ export async function runCli(
         if (rest.length === 0) break;
         const text = await engine.setNote(thread(), rest.join(" "));
         return ok({ message: text }, text);
+      }
+      case "broadcast": {
+        const sent = await engine.broadcast(projectId(), ctx.threadId ?? null, rest.join(" "), { agents: flags.has("agents") });
+        return ok({ message: sent }, sent);
       }
       case "message": {
         const [to, ...text] = rest;
@@ -475,8 +491,26 @@ export async function runCli(
         return ok(next, `${stageId}: role ${next.role}\n${next.prompt}`);
       }
       case "config": {
+        const cost = flag("ticket-cost-command");
+        if (cost !== undefined) store.setConfig(projectId(), { ...store.getConfig(projectId()), ticketCostCommand: cost });
+        const watch = flag("watch-command");
+        if (watch !== undefined) store.setConfig(projectId(), { ...store.getConfig(projectId()), watchCommand: watch });
         const verify = flag("check-verify-command");
         if (verify !== undefined) store.setConfig(projectId(), { ...store.getConfig(projectId()), checkVerifyCommand: verify });
+        // The backstop on running agents; memory decides below it.
+        const max = flag("max-running-stages");
+        if (max !== undefined) {
+          const value = Number(max);
+          if (!Number.isInteger(value) || value < 1 || value > 64) throw new FactoryError("--max-running-stages takes a whole number from 1 to 64.");
+          store.setConfig(projectId(), { ...store.getConfig(projectId()), maxRunningStages: value });
+        }
+        // New stages start only while at least this share of memory is free.
+        const memory = flag("min-free-memory");
+        if (memory !== undefined) {
+          const value = Number(memory);
+          if (!Number.isInteger(value) || value < 0 || value > 90) throw new FactoryError("--min-free-memory takes a whole percentage from 0 to 90.");
+          store.setConfig(projectId(), { ...store.getConfig(projectId()), minFreeMemoryPercent: value });
+        }
         return { exitCode: 0, stdout: JSON.stringify(store.getConfig(projectId()), null, 2) };
       }
       case "tickets-config": {

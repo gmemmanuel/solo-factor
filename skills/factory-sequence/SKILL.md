@@ -7,8 +7,15 @@ description: Decide which tickets can be built side by side and which must wait,
 
 Almost every project has work that cannot run in parallel: two tickets that
 edit the same function, one that needs another's schema, a deploy slot only
-one branch can use. A lane is a queue of tickets that would collide. Lanes
-run side by side; inside a lane, one ticket at a time.
+one branch can use.
+
+A **lane** groups tickets by the area they touch, so the Board reads as a
+map of the work. A lane does not hold anything back: the factory starts
+every ticket whose waits are clear, highest priority first, while the
+machine has memory to spare. What keeps two colliding tickets apart is a
+**wait**: the later one's build does not start until the earlier one is
+done. (Its plan review may start sooner; that touches no code.) This skill
+is how the waits get set from evidence instead of from memory.
 
 The work is split on purpose. **Scripts collect the evidence and enforce the
 rules. You make the judgments a script cannot.** The script refuses a
@@ -47,14 +54,19 @@ prints `board_sha256` and where to write the schedule.
 verdict. For each pair, read both plans' touch lists:
 
 - **They really collide** (the same function, the same region, or one
-  builds on the other): same lane, in order.
+  builds on the other): leave it. The script makes the later ticket wait
+  for the earlier one. If one truly depends on the other, also say so on
+  the ticket: `bb solo-factor ticket block <KEY> --by <KEY>`.
 - **They are independent** (different functions in a wide file, each adding
   its own keys to a registry or a strings file): record a `coordinate`
   entry naming the files, why the behaviours are independent, and the
   evidence you read. A clean merge alone proves nothing.
-- **You did not judge it:** the script makes the later ticket wait for the
-  earlier one to merge. Safe, and slow. Leaving wide files unjudged is how
-  every pair ends up waiting.
+- **You did not judge it:** the same as a real collision: the later ticket
+  waits. Safe, and slow. Leaving wide files unjudged is how every pair ends
+  up waiting.
+
+"Earlier" is the ticket higher in its lane; between lanes, the one in the
+lane listed first.
 
 **3. Write the schedule** to the path `collect` printed:
 
@@ -77,21 +89,18 @@ verdict. For each pair, read both plans' touch lists:
 
 Rules for building it:
 
-- **Every lane is independent of every other lane, and its first ticket can
-  start now.** Two tickets share a lane only when they would really collide
-  or one depends on the other.
+- **A lane is an area of the product** (checkout, search, maintenance), not
+  a queue. Put a ticket where the founder would look for it.
 - **A ticket never changes lanes.** Start from the previous schedule. Add a
   new ticket to the lane it collides with, or to a new lane. Do not rebuild
   lanes around new work. If the founder asks for a move, list the ticket
   under `moved`.
-- **Stay within the lane limit** (`lanes.max` in `factory.config.json`).
-  The limit is the founder's attention and the machine's memory. When
-  independent work would exceed it, queue it behind the lane it is closest
-  to.
-- **Group lanes by what they contend for.** If only one branch at a time can
-  use a dev deploy slot or a device, tickets that need the same one belong
-  in the same lane where no dependency says otherwise; otherwise every lane
-  spends the day queueing for one turn.
+- **Stay within the lane limit** (`lanes.max` in `factory.config.json`): a
+  Board with a dozen lanes is one nobody reads.
+- **Do not add waits for shared dev resources.** A deploy slot or a device
+  only one branch can use is handled at the moment of use, by turns
+  (`scripts/factory/turn.mjs`), and merges by the ship turn. A wait for
+  those would hold a whole build for a few minutes of contention.
 - **Order each lane by impact on users:** what hurts the most users, or
   hurts one badly, first; polish last. Only a dependency forces an
   exception. Work in flight leads its lane; the founder's own reordering in
@@ -109,9 +118,10 @@ node scripts/factory/sequence.mjs validate   # prints the table, or every reason
 node scripts/factory/sequence.mjs publish    # validates again, then syncs the factory
 ```
 
-Publishing queues new tickets, moves a ticket whose lane changed, and drops
-an unstarted ticket that left the schedule. It never reorders a lane and
-never stops work that has started. Each ticket starts where its step says
+Publishing queues new tickets, moves a ticket whose lane changed, sets each
+ticket's waits, and drops an unstarted ticket that left the schedule. It
+never reorders a lane and never stops work that has started. To change one
+queued ticket's waits by hand: `bb solo-factor wait-set <KEY> --on <KEY>`. Each ticket starts where its step says
 (`review`: plan review; `build`: build; `small-bug`: fix), carries its
 plan's tier and builder, and waits for the tickets the script worked out.
 

@@ -235,6 +235,8 @@ export const DEFAULT_CONFIG: Config = {
   ticketUrl: "",
   trackerStatesCommand: "",
   checkVerifyCommand: "",
+  watchCommand: "",
+  ticketCostCommand: "",
   ticketsPath: "",
   vaultSyncCommand: "",
   ticketKeyPrefix: "",
@@ -245,7 +247,8 @@ export const DEFAULT_CONFIG: Config = {
   ],
   agentOrder: [],
   maxActiveItems: 8,
-  maxRunningStages: 6,
+  maxRunningStages: 16,
+  minFreeMemoryPercent: 20,
   agents: {
     architect: {
       label: "Architect",

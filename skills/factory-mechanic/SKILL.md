@@ -87,6 +87,13 @@ question asked in chat gets lost. A chat reply to them
 asks nothing; when you need their answer, ask in the inbox and say in one line
 that you did.
 
+**Something the founder should know, with nothing to decide, goes to the FYI
+section** with `factory_tell_founder` (or `bb solo-factor fyi`): a cost or
+routing change, an outage and when it ends, a finding they would want to hear
+about. Only you and the Architect have it. Keep it rare: an FYI nobody would
+miss is noise. If the founder has to choose or do anything, it is a question,
+not an FYI.
+
 ### Claude account changes and provider handoffs
 
 When the founder says they have switched provider accounts and asks you to unblock waiting sessions, run `bb solo-factor quota wake-claude` in that project. It releases the Factory's recorded Claude quota waits. Report how many were released and any still waiting.
