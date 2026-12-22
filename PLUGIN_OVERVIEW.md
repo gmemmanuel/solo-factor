@@ -2,10 +2,13 @@ Run tickets through a pipeline of independent agents, in swimlanes, and get aske
 
 ## What you get
 
-- Pages in the navigation rail: **Inbox**, **Board**, **Backlog** and **Agents**, plus settings for who plays each role.
+- Pages in the navigation rail: **Inbox**, **Board**, **Backlog**, **Done**, **Performance** and **Agents**, plus settings for who plays each role.
 - Tickets built in: a Backlog by category and priority, and one folder of plain files per ticket (its text, its plan, its reviews) in your planning repository. No outside tracker.
 - Swimlanes that organise tickets by area; every ticket whose dependencies are clear runs while memory allows, highest priority first.
 - A pipeline where every stage is a fresh thread in the ticket's own worktree, on the model chosen for that role.
+- Two models per role. You choose which runs; the other takes over when that account's usage runs out.
+- What each ticket took: time, where the time went, tokens, and their cost at API list prices, read from the agent logs already on your machine.
+- Pausing instead of thrashing: when memory is short, the least important running stage pauses and later resumes in the same thread (macOS).
 - An inbox for founder decisions, stalls and failures. Answers go back to the thread that asked.
 - Standing agents (Architect, Mechanic, Observer, Deployer, Integrator, Cleaner) as pinned threads with a memory file in your repo.
 - Bundled, editable process skills for planning, plan review, building, code review, shipping and diagnosing bugs, and an onboarding skill that fits the factory to your project.

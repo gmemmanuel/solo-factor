@@ -30,6 +30,9 @@ When something is tempting to hardcode, ask which layer it belongs to. It is alm
 | `src/factory/tickets.ts`, `ticketStore.ts`, `ticketHub.ts`, `ticketCli.ts` | Tickets as files: the format (pure), the one writer, per-project stores, the `ticket` commands |
 | `src/app/` | The ticket pages: Backlog, the ticket panel and its markdown editor |
 | `src/factory/assess.ts`, `quota.ts` | Blinded assessment as a service; waiting out and waking usage limits |
+| `src/factory/roles.ts` | Which of a role's two models runs |
+| `src/factory/ticketStats.ts`, `performance.ts`, `scripts/usage-scan.mjs` | What a ticket took, and the Performance page: turns from bb, tokens from the agents' own logs |
+| `src/hostThreadClasses.txt` | bb's thread classes the plugin must generate; the live check fails when it drifts |
 | `src/factory/machine.ts` | Free memory, swap and disk, and memory held per checkout, for the header meter and memory-based admission (macOS tools; empty readings elsewhere) |
 | `app.tsx` | The pages: inbox, swimlanes, standing agents, settings |
 | `skills/` | Shipped with the plugin: `factory` (worker protocol), charters (`factory-architect`, `-issue-owner`, `-mechanic`, `-observer`, `-deployer`, `-integrator`, `-cleaner`, `-contacts`), process (`factory-debug`, `-plan`, `-review-plan`, `-build`, `-review-code`, `-ship`, `-sequence`, `-tracker`) and `factory-onboarding` |

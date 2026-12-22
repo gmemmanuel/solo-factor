@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { memoryByCheckout, parseCwds, parseRss, parseSwap } from "../src/factory/machine";
+import { dockerQuitHold, lookAtTestDb, memoryByCheckout, parseCwds, parseEtime, parseRss, parseSwap, testDbUnused, type TestDbIdle } from "../src/factory/machine";
 
 describe("machine meter parsers", () => {
   it("reads swap from sysctl", () => {
@@ -17,5 +17,63 @@ describe("machine meter parsers", () => {
     const nested = memoryByCheckout(["/w/a", "/w/a/sub"], cwds, rss);
     expect(nested["/w/a"]).toBeCloseTo(1);
     expect(nested["/w/a/sub"]).toBeCloseTo(0.5);
+  });
+});
+
+describe("docker quit hold", () => {
+  const idle = { dockerAgeSeconds: 3 * 3600, msSinceLastQuit: null, commands: ["/usr/bin/login", "node server.js"] };
+  it("parses ps etime", () => {
+    expect(parseEtime("05:07")).toBe(307);
+    expect(parseEtime(" 1:02:03")).toBe(3723);
+    expect(parseEtime("2-00:00:01")).toBe(172801);
+    expect(parseEtime("")).toBeNull();
+  });
+  it("quits an idle Docker that has been open a while", () => {
+    expect(dockerQuitHold(idle)).toBeNull();
+  });
+  it("keeps a Docker opened in the last 30 minutes", () => {
+    expect(dockerQuitHold({ ...idle, dockerAgeSeconds: 29 * 60 })).toMatch(/30 minutes/);
+  });
+  it("quits at most once an hour", () => {
+    expect(dockerQuitHold({ ...idle, msSinceLastQuit: 59 * 60_000 })).toMatch(/last hour/);
+    expect(dockerQuitHold({ ...idle, msSinceLastQuit: 61 * 60_000 })).toBeNull();
+  });
+  it("keeps Docker while CI or a deploy runs or waits", () => {
+    for (const command of [
+      "/Users/x/actions-runner/bin/Runner.Worker spawnclient 104 107",
+      "/opt/homebrew/bin/supabase functions deploy orders --project-ref abc",
+      "docker compose up -d db",
+      "node scripts/factory/turn.mjs take api",
+    ]) expect(dockerQuitHold({ ...idle, commands: [...idle.commands, command] }), command).toMatch(/needs Docker/);
+  });
+  it("ignores look-alikes", () => {
+    expect(dockerQuitHold({ ...idle, commands: ["vim supabase-notes.md", "node scripts/factory/status.mjs"] })).toBeNull();
+  });
+});
+
+describe("a leftover test database", () => {
+  const MIN = 60_000;
+  const db = ["supabase_db_app"];
+  /** Looks once a minute from minute `from` to `to`. */
+  const watch = (idle: TestDbIdle | null, from: number, to: number, connections: number | null = 0, containers = db) => {
+    for (let m = from; m <= to; m++) idle = lookAtTestDb(idle, { containers, connections, now: m * MIN });
+    return idle;
+  };
+  it("is unused after 30 minutes with nobody connected, and not before", () => {
+    expect(testDbUnused(watch(null, 0, 29))).toBe(false);
+    expect(testDbUnused(watch(null, 0, 30))).toBe(true);
+  });
+  it("starts over when someone connects, when it cannot be asked, or when it is replaced", () => {
+    const nearly = watch(null, 0, 29);
+    expect(testDbUnused(watch(watch(nearly, 30, 30, 1), 31, 40))).toBe(false);
+    expect(testDbUnused(watch(watch(nearly, 30, 30, null), 31, 40))).toBe(false);
+    expect(testDbUnused(watch(nearly, 30, 40, 0, ["supabase_db_other"]))).toBe(false);
+  });
+  it("starts over after a gap, such as the machine sleeping", () => {
+    expect(testDbUnused(watch(watch(null, 0, 10), 60, 70))).toBe(false);
+  });
+  it("leaves Docker alone while anything else runs in it", () => {
+    expect(watch(null, 0, 40, 0, [...db, "supabase_auth_app"])).toBeNull();
+    expect(watch(null, 0, 40, 0, [])).toBeNull();
   });
 });

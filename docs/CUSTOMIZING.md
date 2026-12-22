@@ -60,7 +60,7 @@ The Mechanic asks these during onboarding and recommends an answer for each.
 9. **What a ticket cost, and what is stuck.** Two optional project commands:
    a cost command whose first line is shown on a shipped ticket's change
    note, and a watch command, run every minute, whose new lines reach the
-   Architect (for a stall nobody is looking at). The factory supplies the
+   Mechanic (for a stall nobody is looking at). The factory supplies the
    slot; what they measure is yours.
 
 ## Using your own skills for a stage

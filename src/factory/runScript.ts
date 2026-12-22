@@ -5,6 +5,22 @@
 /** bb's Conductor layout titles its Run terminal this; sharing it lets either Run button replace the other's. */
 export const RUN_TERMINAL_TITLE = "Run";
 export const RUN_SETTINGS_FILE = ".conductor/settings.toml";
+/**
+ * While a Run is up, the project's Run command may write the link that opens
+ * its dev server on a phone here, one line, and remove it on exit. The inbox
+ * offers it beside the Run button, so a Run started from the phone can be
+ * opened on that phone without scanning the computer's screen.
+ */
+export const RUN_LINK_FILE = ".context/run-link";
+
+/** The link in a Run's link file, or null. Only an app or web link: never script, data or file URLs. */
+export function parseRunLink(text: string): string | null {
+  const link = text.trim().split(/\r?\n/)[0]?.trim() ?? "";
+  if (link.length === 0 || link.length > 2000 || /\s/.test(link)) return null;
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\/[^/]/i.exec(link)?.[1]?.toLowerCase();
+  if (scheme === undefined || ["javascript", "data", "file", "vbscript", "blob"].includes(scheme)) return null;
+  return link;
+}
 
 function tomlString(raw: string): string | null {
   const value = raw.trim();
@@ -92,7 +108,7 @@ export function parsePreRun(text: string): string | null {
 /**
  * The shell prefix that runs main's pre-run step in the workspace and starts
  * the Run command only if it succeeds: a step that could not put the ticket's
- * server code on dev stops the Run (founder).
+ * server code on dev stops the Run.
  */
 export function preRunPrefix(mainPath: string, preRun: string): string {
   const script = preRun.startsWith("/") ? preRun : `${mainPath}/${preRun.replace(/^\.\//, "")}`;

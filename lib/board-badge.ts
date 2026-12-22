@@ -1,15 +1,53 @@
 /**
- * The Board badge: how many finished tickets are waiting for the founder to
- * archive (they review and archives them to see throughput, and kept opening the
- * Board to check; 5 Dec 2026), green while tickets are moving. With nothing to
- * archive it is the plain green dot. app.tsx's REPLY_PILL_CSS keys the green on a label
- * ending " moving", so that part always comes last.
+ * The Board badge: how many tickets are in flight (green), and beside it how
+ * many finished tickets wait for the founder to review and archive (purple,
+ * GitHub's merged colour). They review and archives finished tickets to see
+ * throughput and wanted the in-flight count on the pill too
+ *. bb draws one count per badge, so the count is the in-flight
+ * number and BOARD_BADGE_CSS draws the finished number from the label: keep the
+ * label shapes "<n> finished to archive, <m> in flight", "<m> in flight" and
+ * "<n> finished to archive".
  */
-export function boardBadge(items: { status: string }[]): { count?: number; label: string } | null {
-  const moving = items.filter((item) => item.status === "running").length;
-  const toArchive = items.filter((item) => item.status === "done").length;
-  const movingLabel = moving === 0 ? null : `${moving} ticket${moving === 1 ? "" : "s"} moving`;
-  if (toArchive === 0) return movingLabel === null ? null : { label: movingLabel };
-  const archiveLabel = `${toArchive} finished to archive`;
-  return { count: toArchive, label: movingLabel === null ? archiveLabel : `${archiveLabel}, ${movingLabel}` };
+export function boardBadge(items: { status: string }[]): { count: number; label: string } | null {
+  // Only tickets an agent is moving: one waiting on their check is counted by the Inbox badge,
+  // and on the Board it has no green dot, so counting it here read as wrong.
+  const inFlight = items.filter((item) => item.status === "running").length;
+  const finished = items.filter((item) => item.status === "done").length;
+  const finishedLabel = `${finished} finished to archive`;
+  if (inFlight === 0) return finished === 0 ? null : { count: finished, label: finishedLabel };
+  const flightLabel = `${inFlight} in flight`;
+  return { count: inFlight, label: finished === 0 ? flightLabel : `${finishedLabel}, ${flightLabel}` };
+}
+
+const MERGED = "#8957e5";
+const GREEN = "#10b981";
+const BADGE = '[data-nav-rail-badge="count"]';
+
+/**
+ * Colours and corners for the Board badge, black text on both:
+ * the in-flight count green at bb's top right, the finished count purple at the
+ * bottom left. bb draws the one count it has at the top right, so with nothing
+ * in flight that count (then the finished one) moves to the bottom left.
+ */
+export function boardBadgeCss(): string {
+  const board = 'button[aria-label^="Board, "]';
+  const pill = `display: flex; align-items: center; justify-content: center; height: 0.875rem; min-width: 0.875rem; padding: 0 0.25rem; border-radius: 9999px; background: ${MERGED}; color: #000; font-size: 0.625rem; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums;`;
+  const rules = [
+    `${board} { position: relative; }`,
+    `${board}[aria-label*=" in flight"] ${BADGE} > span { background: ${GREEN} !important; color: #000 !important; }`,
+    `${board}[aria-label*=" to archive"]:not([aria-label*=" in flight"]) ${BADGE} { top: auto !important; right: auto !important; bottom: -0.25rem !important; left: -0.25rem !important; }`,
+    `${board}[aria-label*=" to archive"]:not([aria-label*=" in flight"]) ${BADGE} > span { background: ${MERGED} !important; color: #000 !important; }`,
+    `${board}[aria-label*=" finished to archive, "]::after { position: absolute; bottom: -0.25rem; left: -0.25rem; pointer-events: none; ${pill} }`,
+  ];
+  // The founder wants the full number, not bb's "9+". CSS cannot read a number out of
+  // the label, so each count up to 99 has its own rule. The numbered rules are more specific than "99+".
+  rules.push(`${board}[aria-label*=" finished to archive, "]::after { content: "99+"; }`);
+  for (let n = 1; n <= 99; n += 1) rules.push(`${board}[aria-label*=" finished to archive, "][aria-label^="Board, ${n} finished to archive, "]::after { content: "${n}"; }`);
+  // bb writes its own count, as "9+" from ten up: hide that text and draw the number in its pill.
+  for (let n = 10; n <= 99; n += 1) {
+    const pills = [`${board}[aria-label$=" ${n} in flight"]`, `${board}[aria-label="Board, ${n} finished to archive"]`].map((button) => `${button} ${BADGE} > span`);
+    rules.push(`${pills.join(", ")} { font-size: 0 !important; }`);
+    rules.push(`${pills.map((pill) => `${pill}::after`).join(", ")} { content: "${n}"; font-size: 0.625rem; }`);
+  }
+  return rules.join("\n");
 }

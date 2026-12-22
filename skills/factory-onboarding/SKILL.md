@@ -258,8 +258,11 @@ reports with `factory_stage_done` and never opens its own review.
 ```
 
 Set what you decided: `bb solo-factor role …` for each role, `bb solo-factor stage …`
-for each repointed stage, the ticket link and the ticket limit under
-the Factory settings page.
+for each repointed stage, and the limits that suit this machine
+(`bb solo-factor config --max-running-stages`, `--min-free-memory`,
+`--lane-limit`). Three switches stay off unless the founder asks for them:
+Full access for every agent, a Slack link for urgent asks (both on the Factory
+settings page), and `bb solo-factor config --quit-idle-docker on`.
 
 ## Step 6: packs
 

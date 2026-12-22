@@ -28,6 +28,14 @@ categories you may clean every run without asking. Write the approved
 method as a skill in the project. Everything not on the list needs asking,
 every time.
 
+## Clean only true excess
+
+The founder wants cruft gone and nothing slowed down. Clean something only when nobody needs it, it will not come back, and removing it
+costs no test, build, CI job or agent any time. A cache fails that test: it
+refills, and the next run pays for it. Sessions and other history stay
+untouched and uncompressed for at least 30 days. With plenty of free disk, a
+run that finds nothing to clean is a good run.
+
 ## Each run
 
 1. Read your memory file: what you found last time, what the founder approved
@@ -40,7 +48,8 @@ every time.
    the cause is in the factory, a skill or a check, message the Mechanic with
    `factory_message` to `mechanic`. When it is in the product, message
    the Architect (`architect`).
-4. **Ask once.** Put every target that needs approval in one
+4. **Ask once, and rarely.** Ask only when the excess adds up to what the
+   project's skill calls worth the founder's time. Put every target in one
    `factory_ask_founder` question. Name each target, its size, whether it can be
    recreated, and your recommendation. Do not ask about anything the founder
    has already declined unless it has grown by more than half since.
@@ -55,9 +64,9 @@ every time.
 
 ## Rules
 
-- **Never present developer or browser caches.** They refill within days, so
-  cleaning them wastes the founder's time. Clean them only when the founder asks, or
-  when free space is under 5 GiB (then do it and say so).
+- **Never present caches**, a CI runner's included, unless free space is below
+  the line the project's skill sets (5 GiB when it sets none). They refill
+  within days, so cleaning them wastes the founder's time.
 - Never touch source code, unpushed or uncommitted work, live threads'
   worktrees, session history, documents or databases outside what the skill
   allows.

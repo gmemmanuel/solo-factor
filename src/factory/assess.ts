@@ -5,11 +5,26 @@
 // still without a verdict into a folder of their own, away from any answer
 // key, starts one fresh assessor thread there with no factory tools, and when
 // that thread finishes copies the verdicts back and tells the requester.
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { FactoryError } from "./engine.js";
+
+/** A model chosen to read one batch, instead of the assessor role's. */
+export interface Reader {
+  providerId: string;
+  model: string;
+  effort: string;
+}
+
+/** A model that answered in the assessor's session, from the provider's own log. */
+export interface ServedModel {
+  model: string;
+  /** The company that served it, when the log names one. */
+  servedBy?: string;
+  calls: number;
+}
 
 export interface Assessment {
   id: string;
@@ -22,6 +37,8 @@ export interface Assessment {
   requesterThreadId: string | null;
   threadId: string | null;
   done: boolean;
+  /** The reader the requester chose; absent when the assessor role's own model reads. */
+  reader?: Reader;
   /** The exact failed turn already granted this assessment’s one automatic retry. */
   quotaRetryRequestId?: string;
 }
@@ -56,7 +73,7 @@ export function findAssessmentByThread(threadId: string): Assessment | null {
  * Copy the brief (README.md) and every packet (*.md) that has no verdict yet
  * into a fresh folder. Nothing else crosses: no answer keys, no run files.
  */
-export function prepareAssessment(input: { id: string; projectId: string; source: string; requesterThreadId: string | null; workRoot: string }): Assessment {
+export function prepareAssessment(input: { id: string; projectId: string; source: string; requesterThreadId: string | null; workRoot: string; reader?: Reader }): Assessment {
   const source = path.resolve(input.source);
   const brief = path.join(source, "README.md");
   if (!existsSync(brief)) throw new FactoryError(`${source} has no README.md: the assessor brief must be in the packets directory.`);
@@ -70,7 +87,7 @@ export function prepareAssessment(input: { id: string; projectId: string; source
     .map((name) => name.slice(0, -".md".length))
     .filter((packet) => !judged.has(packet))
     .sort();
-  if (packets.length === 0) throw new FactoryError(`Every packet in ${source} already has a verdict.`);
+  if (packets.length === 0) throw new FactoryError(`Every packet in ${source} already has a verdict. For a second reader, copy README.md and the packets to a folder of its own.`);
   // Inside the project's main checkout (.context is ignored by git), where the
   // assessor's agent is allowed to write.
   const workDir = path.join(input.workRoot, ".context", "assessments", input.id, "packets");
@@ -116,4 +133,24 @@ export function collectVerdicts(assessment: Assessment): { copied: string[]; mis
     }
   }
   return { copied, missing };
+}
+
+/** Whether the log's model is the one asked for; a provider may add a date to the name. */
+const sameModel = (asked: string, served: string) => served === asked || new RegExp(`^${asked.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-\\d{8}$`).test(served);
+
+/**
+ * Who read a batch, for the requester's report and as one line of
+ * `readers.jsonl` beside the packets. The asked-for model is not proof: only
+ * the provider's own log says what answered, so a different or unknown model
+ * is said plainly.
+ */
+export function recordReader(assessment: Assessment, asked: Reader, served: ServedModel[], verdicts: string[]): string {
+  const confirmed = served.length > 0 && served.every((entry) => sameModel(asked.model, entry.model));
+  appendFileSync(path.join(assessment.source, "readers.jsonl"), `${JSON.stringify({
+    assessment: assessment.id, threadId: assessment.threadId, asked, served, confirmed, verdicts, finishedAt: new Date().toISOString(),
+  })}\n`);
+  const names = served.map((entry) => `${entry.model}${entry.servedBy === undefined ? "" : ` (${entry.servedBy})`}`).join(", ");
+  if (confirmed) return `Read by ${names} through ${asked.providerId}.`;
+  const what = served.length === 0 ? "its log does not show which model answered" : `its log shows ${names}`;
+  return `Reader not confirmed: ${asked.model || "the default model"} was asked for through ${asked.providerId}, but ${what}.${assessment.reader === undefined ? "" : " Do not count these verdicts as that reader's."}`;
 }

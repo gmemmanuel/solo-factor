@@ -9,15 +9,18 @@ import { execFile } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import { basename, extname, isAbsolute, join } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { z } from "zod";
+import { buildPerformance, parseFixes, parseQaSpend, performanceSchema, usageScanSchema, type UsageScan } from "./src/factory/performance.js";
 import { CLI_COMMANDS, formatStatus, runCli } from "./src/factory/cli.js";
 import { DEFAULT_CONFIG } from "./src/factory/defaults.js";
 import {
   FactoryEngine,
   FactoryError,
   FYI_ROLES,
+  type AccountUsage,
   type Effects,
   type SpawnRequest,
 } from "./src/factory/engine.js";
@@ -30,13 +33,52 @@ import {
   itemSchema,
   prFromReport,
 } from "./src/factory/model.js";
-import { readMachine, type MachineReading } from "./src/factory/machine.js";
+import { servedModels } from "./src/factory/servedModels.js";
+import { DroidLogin } from "./src/factory/droidLogin.js";
+import { dockerQuitHold, lookAtTestDb, onlyTestDatabases, parseEtime, readMachine, TEST_DB_CONNECTIONS_SQL, testDbUnused, type MachineReading, type TestDbIdle } from "./src/factory/machine.js";
 import { FactoryStore } from "./src/factory/store.js";
 import { listTickets, showTicket, ticketLine } from "./src/factory/ticketCli.js";
 import { TicketHub } from "./src/factory/ticketHub.js";
 import { parsePriority, parseStatus, parseType, TicketError } from "./src/factory/ticketStore.js";
+import { explainTime, pairTurns, summarize, wakeKind, type ThreadFacts } from "./src/factory/ticketStats.js";
 import { CATEGORY_ID, TICKET_PRIORITIES, TICKET_STATUSES, TICKET_TYPES, planReviewed, sameGroup, templateBody, ticketSchema, type Ticket } from "./src/factory/tickets.js";
 import { liveSchema, liveTickets, pullRequestBase, ticketRowSchema } from "./src/factory/ticketView.js";
+
+// The last time the factory quit Docker Desktop, for the one-an-hour hold.
+let lastDockerQuitAt: number | null = null;
+
+/** A command's output, or null when it failed. */
+const runFile = (file: string, args: string[]) => new Promise<string | null>((resolve) => {
+  execFile(file, args, { timeout: 15_000 }, (error, stdout) => resolve(error ? null : String(stdout ?? "").trim()));
+});
+/** The Docker CLI from wherever it is installed. */
+async function docker(args: string[]): Promise<string | null> {
+  for (const file of ["/usr/local/bin/docker", "/opt/homebrew/bin/docker", "/Applications/Docker.app/Contents/Resources/bin/docker"]) {
+    const output = await runFile(file, args);
+    if (output !== null) return output;
+  }
+  return null;
+}
+
+// A leftover test database kept Docker open and new tickets waiting for memory
+// for memory. Looked at every minute, so a real connection is not missed.
+let testDbIdle: TestDbIdle | null = null;
+async function lookAtDocker(): Promise<string[] | null> {
+  const names = await docker(["ps", "--format", "{{.Names}}"]);
+  const containers = names === null ? [] : names.split("\n").filter((name) => name !== "");
+  let connections: number | null = null;
+  if (onlyTestDatabases(containers)) {
+    connections = 0;
+    for (const name of containers) {
+      const count = await docker(["exec", name, "psql", "-U", "postgres", "-d", "template1", "-Atc", TEST_DB_CONNECTIONS_SQL]);
+      if (count === null || !/^\d+$/.test(count)) { connections = null; break; }
+      connections += Number(count);
+    }
+  }
+  testDbIdle = lookAtTestDb(testDbIdle, { containers, connections, now: Date.now() });
+  return names === null ? null : containers;
+}
+const dockerPid = async () => (await runFile("/usr/bin/pgrep", ["-x", "com.docker.backend"]))?.split("\n")[0] || null;
 
 const CHANGED = "factory-changed";
 const INBOX_ARRIVED = "factory-inbox-arrived";
@@ -56,9 +98,23 @@ const stateSchema = z.object({
   agents: z.array(agentStateSchema),
   /** Where each standing agent's memory file is, for the page's open button. */
   memoryFiles: z.array(z.object({ agentId: z.string(), hostId: z.string(), path: z.string() })),
+  /** This Mac's bb host, so the inbox can open files its entries link to. */
+  hostId: z.string().nullable(),
+  /** Each provider account's usage windows as bb reports them, keyed by provider id. */
+  usage: z.record(z.string(), z.object({ status: z.string(), planLabel: z.string().nullable().optional(), windows: z.array(z.object({ label: z.string(), usedPercent: z.number(), resetsAt: z.string().nullable(), model: z.string().optional() }).loose()).optional() }).loose()).default({}),
 });
 export type FactoryState = z.infer<typeof stateSchema>;
 
+const signInsSchema = z.object({
+  droid: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("idle") }),
+    z.object({ kind: z.literal("starting") }),
+    z.object({ kind: z.literal("waiting"), url: z.string(), code: z.string() }),
+    z.object({ kind: z.literal("signed-in") }),
+    z.object({ kind: z.literal("failed"), message: z.string() }),
+  ]),
+  slackLinkSaved: z.boolean(),
+});
 const catalogSchema = z.object({
   providers: z.array(z.object({ id: z.string(), name: z.string() })),
   models: z.array(
@@ -82,6 +138,10 @@ export const rpcContract = defineRpcContract({
     output: configSchema,
   },
   resetConfig: { input: projectRef, output: configSchema },
+  /** Factory settings' sign-ins: Droid's state and whether a Slack link is saved (never the link). */
+  signIns: { input: z.object({}), output: signInsSchema },
+  startDroidLogin: { input: z.object({}), output: signInsSchema },
+  saveSlackLink: { input: z.object({ url: z.string().trim().max(500).nullable() }), output: signInsSchema },
   enqueue: {
     input: projectRef.extend({
       key: z.string().trim().min(1).max(40),
@@ -108,6 +168,35 @@ export const rpcContract = defineRpcContract({
   answerRoute: { input: entryRef, output: z.object({ threadId: z.string(), provider: z.string(), mentionId: z.string() }) },
   /** A shipped ticket's cost line from the project's ticket cost command, or null. */
   ticketCost: { input: itemRef, output: z.object({ text: z.string().nullable() }) },
+  /** The Performance page's data. The first read of the agents' logs takes minutes: `reading` until it is done. */
+  performance: {
+    input: projectRef,
+    output: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("page"), page: performanceSchema }),
+      z.object({ kind: z.literal("reading"), since: z.number() }),
+      z.object({ kind: z.literal("problem"), message: z.string() }),
+    ]),
+  },
+  ticketStats: {
+    input: itemRef,
+    output: z
+      .object({
+        filed: z.string().nullable(),
+        filedAt: z.number().nullable(),
+        planReviewStartedAt: z.number().nullable(),
+        finishedAt: z.number().nullable(),
+        merged: z.boolean(),
+        activeMs: z.number(),
+        tokens: z.object({ fresh: z.number(), cacheRead: z.number(), cacheWrite: z.number(), output: z.number(), total: z.number() }),
+        costUsd: z.number().nullable(),
+        unpricedThreads: z.number(),
+        usageState: z.enum(["complete", "partial", "unavailable", "reading"]),
+        stages: z.array(z.object({ stage: z.string(), threads: z.number(), activeMs: z.number(), tokens: z.number(), costUsd: z.number().nullable() })),
+        /** Where the time from plan review starting to finishing went, ms per kind. */
+        time: z.record(z.string(), z.number()),
+      })
+      .nullable(),
+  },
   /** How full the machine is (the meter at the top of bb), and memory held by each running ticket's checkout. */
   machine: {
     input: z.object({}),
@@ -119,6 +208,11 @@ export const rpcContract = defineRpcContract({
   },
   /** The before/after renders on a check entry's ticket. */
   checkScreenshots: { input: entryRef, output: z.array(attachmentSchema.extend({ hostId: z.string().nullable(), hostPath: z.string().nullable() })) },
+  /** Where an image they attached to a reply sits on the host, so a click opens it before they send. */
+  attachmentLocation: {
+    input: z.object({ projectId: z.string().min(1), path: z.string().min(1) }),
+    output: z.object({ hostId: z.string().nullable(), hostPath: z.string().nullable() }),
+  },
   dismiss: { input: entryRef, output: inboxSchema },
   retry: { input: entryRef, output: inboxSchema },
   approve: { input: entryRef.extend({ untested: z.boolean().optional() }), output: z.union([itemSchema, z.object({ needsConfirm: z.string() })]) },
@@ -210,6 +304,20 @@ export const rpcContract = defineRpcContract({
   rotateAgent: { input: projectRef.extend({ agentId: z.string() }), output: agentStateSchema },
 });
 
+/** Waits between retries of a failed urgent Slack ping: about 10 minutes in all. */
+/** The curl fallback for an urgent Slack ping; an object so tests can replace it. */
+export const slackCurl = {
+  run: (url: string, text: string): Promise<string | null> =>
+    new Promise((done) => {
+      const child = execFile("curl", ["-sS", "-m", "10", "-o", "/dev/null", "-w", "%{http_code}", "-H", "Content-Type: application/json", "--data-binary", "@-", url], { timeout: 15_000 }, (error, stdout, stderr) => {
+        if (error) done(String(stderr).trim() || (error instanceof Error ? error.message : String(error)));
+        else done(String(stdout).trim() === "200" ? null : `HTTP ${String(stdout).trim()}`);
+      });
+      child.stdin?.end(JSON.stringify({ text }));
+    }),
+};
+export const SLACK_RETRY_DELAYS_MS = [30_000, 60_000, 120_000, 180_000, 210_000];
+
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -297,15 +405,18 @@ export default async function plugin(bb: BbPluginApi) {
         ...(role.providerId === "" ? {} : { providerId: role.providerId }),
         ...(role.model === "" ? {} : { model: role.model }),
         ...(role.reasoningLevel === "" ? {} : { reasoningLevel: role.reasoningLevel }),
-        ...(role.permissionMode === "" ? {} : { permissionMode: role.permissionMode }),
+        ...(store.getConfig(request.projectId).fullAccess ? { permissionMode: "full" as const } : role.permissionMode === "" ? {} : { permissionMode: role.permissionMode }),
       });
       if (request.target.type === "main-checkout") void nameWorkspace(thread.id, "Agents", false);
       return { threadId: thread.id, environmentId: thread.environmentId };
     },
     async send(threadId, text, senderThreadId, attachments = [], sendAt) {
+      const projectId = (await bb.sdk.threads.get({ threadId }).catch(() => null))?.projectId ?? null;
+      const fullAccess = projectId !== null && store.getConfig(projectId).fullAccess;
       await bb.sdk.threads.send({
         threadId,
         mode: "auto",
+        ...(fullAccess ? { permissionMode: "full" as const } : {}),
         input: [{ type: "text", text, mentions: [] }, ...attachments],
         ...(senderThreadId === undefined ? {} : { senderThreadId }),
         ...(sendAt === undefined ? {} : { sendAt }),
@@ -317,6 +428,11 @@ export default async function plugin(bb: BbPluginApi) {
     threadInfo: (threadId) => bb.sdk.threads.get({ threadId }),
     async threadModel(threadId) {
       return (await bb.sdk.threads.defaultExecutionOptions({ threadId }))?.model ?? null;
+    },
+    async servedModels(threadId) {
+      const events = await bb.sdk.threads.events.list({ threadId, types: ["thread/identity"], order: "desc", limit: "100" });
+      const { providerId } = await bb.sdk.threads.get({ threadId });
+      return servedModels(providerId, [...new Set(events.flatMap((event) => event.type === "thread/identity" ? [event.data.providerThreadId] : []))]);
     },
     async quotaFailureDetail(threadId, requestId) {
       const [request] = await bb.sdk.threads.events.list({ threadId, types: ["client/turn/requested"], order: "desc", limit: "1" });
@@ -456,7 +572,14 @@ export default async function plugin(bb: BbPluginApi) {
         const status = ticketStore.get(blocker)?.status;
         return status !== "done" && status !== "canceled";
       });
-      return { openBlockers, planReviewed: planReviewed(ticketStore.plan(key)), pr: ticket.pr, priority: ticket.priority };
+      return { title: ticket.title, openBlockers, planReviewed: planReviewed(ticketStore.plan(key)), pr: ticket.pr, priority: ticket.priority, shelf: ticket.shelf ?? undefined, type: ticket.type };
+    },
+    unplannedTickets(projectId) {
+      if (!tickets.enabled(projectId)) return [];
+      const ticketStore = tickets.forProject(projectId);
+      return ticketStore.list().tickets
+        .filter((ticket) => (ticket.status === "filed" || (ticket.status === "backlog" && ticket.shelf === "bugs")) && ticketStore.plan(ticket.key) === null)
+        .map((ticket) => ({ key: ticket.key, priority: ticket.priority, status: ticket.status, type: ticket.type }));
     },
     async ticketsShipped(projectId, keys, summary) {
       if (!tickets.enabled(projectId)) return;
@@ -464,7 +587,7 @@ export default async function plugin(bb: BbPluginApi) {
       // The ship stage's report names the pull request it merged. A pipeline
       // that finished without one did not ship: one ticket's small-bug pipeline
       // ended at its fix stage with the fix pushed and unmerged, and was closed
-      //. Such a ticket stays open with a note instead.
+      // Such a ticket stays open with a note instead.
       const pr = Number(prFromReport(summary) ?? NaN);
       for (const key of keys) {
         const ticket = ticketStore.get(key);
@@ -485,7 +608,9 @@ export default async function plugin(bb: BbPluginApi) {
         cols: 160,
         rows: 40,
         title,
-        start: { mode: "command", command: `${exports}${command}` },
+        // Nobody can answer a prompt here. With input closed, a command that asks a question
+        // fails at once and wakes its stage (one ticket sat 42 minutes at a hidden Deno prompt).
+        start: { mode: "command", command: `${exports}exec </dev/null; ${command}` },
       });
       return terminal.id;
     },
@@ -498,6 +623,9 @@ export default async function plugin(bb: BbPluginApi) {
       return readFile(path, "utf8").catch(() => null);
     },
     async memoryFreePercent() {
+      // Checks set the reading; the founder's machine is never measured from a check.
+      const forced = process.env.SOLO_FACTOR_MEMORY_FREE_PERCENT;
+      if (forced !== undefined && forced !== "") return Number(forced);
       // macOS: "System-wide memory free percentage: 41%". Elsewhere: unknown.
       return new Promise<number | null>((resolve) => {
         execFile("/usr/bin/memory_pressure", ["-Q"], { timeout: 10_000 }, (error, stdout) => {
@@ -505,6 +633,39 @@ export default async function plugin(bb: BbPluginApi) {
           resolve(error || match === null ? null : Number(match[1]));
         });
       });
+    },
+    async quitIdleDocker() {
+      // Checks set the state: "idle" quits (and becomes "off"); anything else does nothing.
+      const forced = process.env.SOLO_FACTOR_DOCKER;
+      if (forced !== undefined && forced !== "") {
+        if (forced !== "idle") return null;
+        process.env.SOLO_FACTOR_DOCKER = "off";
+        return "Quit Docker Desktop: no container was running";
+      }
+      const pid = await dockerPid();
+      if (pid === null) return null;
+      const age = parseEtime((await runFile("/bin/ps", ["-o", "etime=", "-p", pid])) ?? "");
+      if (age === null) return null;
+      const commands = ((await runFile("/bin/ps", ["-axww", "-o", "command="])) ?? "").split("\n");
+      if (dockerQuitHold({ dockerAgeSeconds: age, msSinceLastQuit: lastDockerQuitAt === null ? null : Date.now() - lastDockerQuitAt, commands }) !== null) return null;
+      const containers = await lookAtDocker();
+      if (containers === null) return null;
+      if (containers.length > 0) {
+        // Stopping keeps its data; whoever needs it starts it again.
+        if (!testDbUnused(testDbIdle) || (await docker(["stop", ...containers])) === null) return null;
+        testDbIdle = null;
+      }
+      if ((await runFile("/usr/bin/osascript", ["-e", 'quit app "Docker Desktop"'])) === null) return null;
+      lastDockerQuitAt = Date.now();
+      return containers.length === 0
+        ? "Quit Docker Desktop: no container was running"
+        : "Stopped the local test database, unused for 30 minutes, and quit Docker Desktop";
+    },
+    async closeBackground(terminalId) {
+      await bb.sdk.terminals.close({ terminalId, mode: "force" });
+    },
+    async stopThread(threadId) {
+      await bb.sdk.threads.stop({ threadId });
     },
     async backgroundStatus(terminalId) {
       const output = await bb.sdk.terminals.output({ terminalId, tailBytes: 4000 }).catch(() => null);
@@ -521,13 +682,18 @@ export default async function plugin(bb: BbPluginApi) {
       const sources = project?.sources ?? [];
       return (sources.find((source) => source.isDefault === true) ?? sources[0])?.path ?? null;
     },
-    async fileLines(path) {
+    async fileSize(path) {
       try {
         const text = await readFile(path, "utf8");
-        return text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+        return { lines: text.split("\n").length - (text.endsWith("\n") ? 1 : 0), bytes: Buffer.byteLength(text) };
       } catch {
         return null;
       }
+    },
+    async contextTokens(threadId) {
+      const [latest] = await bb.sdk.threads.events.list({ threadId, types: ["thread/contextWindowUsage/updated"], order: "desc", limit: "1" });
+      const used = (latest as { data?: { contextWindowUsage?: { usedTokens?: number | null } } } | undefined)?.data?.contextWindowUsage?.usedTokens;
+      return typeof used === "number" ? used : null;
     },
     async runWatch(projectId, command) {
       const project = (await bb.sdk.projects.list()).find((candidate) => candidate.id === projectId) as
@@ -599,8 +765,157 @@ export default async function plugin(bb: BbPluginApi) {
       return approve(messageOf(error));
     }
   };
+  effects.checkDone = async (projectId, command, { key, threadId, outcome }) => {
+    try {
+      const project = (await bb.sdk.projects.list()).find((candidate) => candidate.id === projectId) as
+        | { sources?: { path?: string; isDefault?: boolean }[] }
+        | undefined;
+      const sources = project?.sources ?? [];
+      const cwd = (sources.find((source) => source.isDefault === true) ?? sources[0])?.path ?? "";
+      const environmentId = (await bb.sdk.threads.get({ threadId })).environmentId;
+      const checkout = environmentId === null ? null : (await bb.sdk.environments.get({ environmentId })).path;
+      if (cwd === "" || checkout === null || checkout === undefined) return;
+      const args = ["--checkout", checkout, "--key", key, "--outcome", outcome];
+      await new Promise<void>((resolve) => {
+        execFile("/bin/sh", ["-c", `${command} "$@"`, "done", ...args], { cwd, timeout: 60_000, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
+          if (error !== null) bb.log.warn(`check done for ${key} failed: ${String(stderr).trim().split("\n").pop() || messageOf(error)}`);
+          else if (String(stdout).trim() !== "") bb.log.info(`check done for ${key}: ${String(stdout).trim().split("\n").pop()}`);
+          resolve();
+        });
+      });
+    } catch (error) {
+      bb.log.warn(`check done for ${key} failed: ${messageOf(error)}`);
+    }
+  };
   const engine = new FactoryEngine(store, effects);
+  /** The project's main checkout on this machine, or "". */
+  const projectFolder = async (projectId: string): Promise<string> => {
+    const project = (await bb.sdk.projects.list()).find((candidate) => candidate.id === projectId) as
+      | { sources?: { path?: string; isDefault?: boolean }[] }
+      | undefined;
+    const sources = project?.sources ?? [];
+    return (sources.find((source) => source.isDefault === true) ?? sources[0])?.path ?? "";
+  };
+  /** One read of the agents' logs at a time, whoever asks. It runs in its own process: the first covers gigabytes. */
+  let usageRead: { since: number; result: Promise<UsageScan | { problem: string }> } | null = null;
+  const readUsage = () => {
+    const result = new Promise<UsageScan | { problem: string }>((resolve) => {
+      const here = dirname(fileURLToPath(import.meta.url));
+      const script = [join(here, "scripts/usage-scan.mjs"), join(here, "../scripts/usage-scan.mjs")].find((path) => existsSync(path));
+      if (script === undefined) return resolve({ problem: "The Factory's log reader is missing. Reinstall the Factory plugin." });
+      const child = execFile(
+        process.execPath,
+        [script, join(dirname(store.file), "usage-cache.json")],
+        { env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, timeout: 20 * 60_000, maxBuffer: 1 << 28 },
+        (error, stdout, stderr) => {
+          usageChild = null;
+          if (error !== null) {
+            bb.log.warn(`usage read failed: ${String(stderr).trim().slice(-500) || messageOf(error)}`);
+            return resolve({ problem: "The agents' logs could not be read. The Factory's log says why." });
+          }
+          try {
+            resolve(usageScanSchema.parse(JSON.parse(String(stdout))));
+          } catch (cause) {
+            bb.log.warn(`usage read unreadable: ${messageOf(cause)}`);
+            resolve({ problem: "The agents' logs were read, but the result made no sense. The Factory's log says why." });
+          }
+        },
+      );
+      usageChild = child;
+    });
+    return { since: Date.now(), result };
+  };
+  const usageForPage = async () => {
+    const started = (usageRead ??= readUsage());
+    const scan = await Promise.race([started.result, new Promise<null>((resolve) => once(() => resolve(null), 8_000))]);
+    if (scan === null) return { kind: "reading" as const, since: started.since };
+    if (usageRead === started) usageRead = null;
+    return scan;
+  };
+  let usageChild: ReturnType<typeof execFile> | null = null;
+  bb.onDispose(() => {
+    usageChild?.kill();
+  });
+  /**
+   * Where urgent asks also reach the founder: a Slack incoming webhook they
+   * pastes in Factory settings. They dropped the Slack error channel for alerts
+   * that go to the factory, and asked to be pinged in Slack only for what
+   * needs them now.
+   */
+  // One POST to the founder's Slack webhook: null when Slack took it, else why not.
+  const postSlack = async (url: string, text: string): Promise<string | null> => {
+    try {
+      const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(10_000) });
+      return response.ok ? null : `HTTP ${response.status}`;
+    } catch (error) {
+      const cause = (error as { cause?: { code?: unknown; message?: unknown } } | null)?.cause;
+      const detail = cause?.code ?? cause?.message;
+      const failure = `${messageOf(error)}${detail === undefined ? "" : ` (${String(detail)})`}`;
+      // bb's bundled Node fails with EBADF on some machines while curl and a plain
+      // Node reach Slack fine. curl
+      // uses the system's networking, so it is the fallback.
+      const viaCurl = await slackCurl.run(url, text);
+      return viaCurl === null ? null : `${failure}; curl: ${viaCurl}`;
+    }
+  };
+  // The link lives in the plugin's own storage, set from Factory settings: as
+  // a bb setting it sat alone on a second settings page (founder:
+  // "seems random").
+  const SLACK_KEY = "slackUrgentWebhook";
+  const slackLink = async (): Promise<string> => {
+    const saved = await bb.storage.kv.get<string>(SLACK_KEY);
+    return typeof saved === "string" ? saved : "";
+  };
+  const droidLogin = new DroidLogin();
+  const signIns = async () => ({ droid: droidLogin.current(), slackLinkSaved: (await slackLink()) !== "" });
+  const pingSlack = async (text: string): Promise<string> => {
+    const url = (await slackLink()).trim();
+    if (url === "") return "No Slack link is set in the Factory's settings, so this reached their inbox only.";
+    if (!/^https:\/\/hooks\.slack\.com\//.test(url)) return "The Slack link in the Factory's settings is not a Slack incoming webhook, so this reached their inbox only.";
+    const failure = await postSlack(url, text);
+    if (failure === null) return "They were also pinged in Slack.";
+    bb.log.info(`urgent Slack ping failed: ${failure}; retrying for 10 minutes`);
+    // The ping matters most when things are broken: once two
+    // outage asks failed with "fetch failed" minutes after the machine restarted,
+    // before its network was up. Try again in the background.
+    const retry = (attempt: number) => {
+      if (attempt >= SLACK_RETRY_DELAYS_MS.length) {
+        bb.log.info("urgent Slack ping gave up after 10 minutes; it is in their inbox only");
+        return;
+      }
+      once(() => {
+        void postSlack(url, text).then((again) => {
+          if (again === null) bb.log.info(`urgent Slack ping delivered on retry ${attempt + 1}`);
+          else {
+            bb.log.info(`urgent Slack ping retry ${attempt + 1} failed: ${again}`);
+            retry(attempt + 1);
+          }
+        });
+      }, SLACK_RETRY_DELAYS_MS[attempt]!);
+    };
+    retry(0);
+    return `The Slack ping failed (${failure}); it is in their inbox, and the Factory keeps retrying Slack for 10 minutes.`;
+  };
   // A ticket write refreshes open pages; an import writes a thousand at once, so changes are gathered.
+  // Every timer this instance starts is cleared on reload. Before 10 Dec 2026 an
+  // update left the old instance's intervals running against a stale handle,
+  // logging an error every 30 seconds (19,000 lines in a day).
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const every = (fn: () => void, ms: number) => {
+    const timer = setInterval(fn, ms);
+    (timer as { unref?: () => void }).unref?.();
+    timers.push(timer);
+    return timer;
+  };
+  const once = (fn: () => void, ms: number) => {
+    const timer = setTimeout(fn, ms);
+    (timer as { unref?: () => void }).unref?.();
+    timers.push(timer);
+    return timer;
+  };
+  bb.onDispose(() => {
+    for (const timer of timers) clearTimeout(timer);
+  });
   let ticketsChangedTimer: ReturnType<typeof setTimeout> | null = null;
   const ticketsChanged = () => {
     if (ticketsChangedTimer !== null) return;
@@ -622,7 +937,7 @@ export default async function plugin(bb: BbPluginApi) {
     return pullRequestBase(project?.gitRemoteUrl);
   }
   const rowOf = ({ body: _body, activity: _activity, ...row }: Ticket) => row;
-  // Statuses that take a ticket off the Board; a waiting factory item leaves its lane with it (founder).
+  // Statuses that take a ticket off the Board; a waiting factory item leaves its lane with it.
   const OFF_BOARD: ReadonlySet<string> = new Set(["backlog", "later", "done", "canceled"]);
   const refuseHeld = (projectId: string, key: string) => {
     const hold = engine.boardHold(projectId, key);
@@ -661,7 +976,7 @@ export default async function plugin(bb: BbPluginApi) {
       const hasBackgroundWork = (waiting.activeBackgroundAgentCount ?? 0) + (waiting.activeBackgroundCommandCount ?? 0) > 0;
       if (!hasBackgroundWork && await engine.onAssessorIdle(thread.id)) return;
       await engine.reconcileInteractions();
-      await engine.onAgentIdle(thread.id);
+      await engine.onAgentIdle(thread.id, hasBackgroundWork);
       await engine.markResting(thread.id);
       if (hasBackgroundWork) return;
       await engine.onIdle(thread.id, lastAssistantText);
@@ -678,15 +993,13 @@ export default async function plugin(bb: BbPluginApi) {
     });
   {
     const minutes = Number(process.env.SOLO_FACTOR_TRACKER_MINUTES ?? 10);
-    const first = setTimeout(followTracker, 60_000);
-    (first as { unref?: () => void }).unref?.();
-    const every = setInterval(followTracker, Math.max(1, minutes) * 60_000);
-    (every as { unref?: () => void }).unref?.();
+    once(followTracker, 60_000);
+    every(followTracker, Math.max(1, minutes) * 60_000);
   }
 
   // The project's watch command: whatever it prints goes to the Architect.
   {
-    const everyWatch = setInterval(
+    every(
       () =>
         guard("watch", async () => {
           for (const project of await bb.sdk.projects.list()) {
@@ -695,21 +1008,53 @@ export default async function plugin(bb: BbPluginApi) {
         }),
       Number(process.env.SOLO_FACTOR_WATCH_MS ?? 60_000),
     );
-    (everyWatch as { unref?: () => void }).unref?.();
+  }
+
+  // Each provider account's usage, from bb, so a role whose account is used up
+  // starts new work on its fallback before any agent hits the limit.
+  {
+    const readUsage = () =>
+      guard("usage", async () => {
+        const fixed = process.env.SOLO_FACTOR_USAGE;
+        const usage = fixed !== undefined ? JSON.parse(fixed) : await bb.sdk.system.usageLimits({});
+        engine.noteUsage(usage as Record<string, AccountUsage>);
+      });
+    void readUsage();
+    every(readUsage, Number(process.env.SOLO_FACTOR_USAGE_POLL_MS ?? 5 * 60_000));
   }
 
   // Background commands the factory runs for stages: wake a stage when its command exits.
   {
-    const everyBackground = setInterval(
+    every(
       () =>
         guard("background", async () => {
           for (const project of await bb.sdk.projects.list()) {
             for (const line of await engine.checkBackground(project.id)) bb.log.info(line);
+            // checkMemory logs its own line; logging it here too doubled every quit and pause.
+            await engine.checkMemory(project.id);
+            // Memory freed since the last event: bring back paused stages and start
+            // what now fits. Only ticket events scheduled before, so one ticket sat
+            // paused at 50% free once until something else moved.
+            await engine.schedule(project.id);
+            const nudge = await engine.checkCapacity(project.id);
+            if (nudge !== null) bb.log.info(`Told the Architect the factory has room (${project.id}).`);
           }
         }),
       Number(process.env.SOLO_FACTOR_BACKGROUND_POLL_MS ?? 30_000),
     );
-    (everyBackground as { unref?: () => void }).unref?.();
+  }
+
+  // Watch for a test database nobody uses (quitIdleDocker stops it when memory is short).
+  if (!process.env.SOLO_FACTOR_DOCKER) {
+    every(
+      () =>
+        guard("test database", async () => {
+          const wanted = (await bb.sdk.projects.list()).some((project) => store.getConfig(project.id).quitIdleDocker);
+          if (wanted && (await dockerPid()) !== null) await lookAtDocker();
+          else testDbIdle = null;
+        }),
+      60_000,
+    );
   }
 
   // After a restart, a stage whose turn was cut off raises no idle event and
@@ -729,8 +1074,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
     });
   {
-    const timer = setTimeout(resumeAfterRestart, process.env.SOLO_FACTOR_RESUME_DELAY_MS === undefined ? 35_000 : Number(process.env.SOLO_FACTOR_RESUME_DELAY_MS));
-    (timer as { unref?: () => void }).unref?.();
+    once(resumeAfterRestart, process.env.SOLO_FACTOR_RESUME_DELAY_MS === undefined ? 35_000 : Number(process.env.SOLO_FACTOR_RESUME_DELAY_MS));
   }
   bb.events.on("thread.active", ({ thread }) => {
     guard("active", async () => {
@@ -739,12 +1083,14 @@ export default async function plugin(bb: BbPluginApi) {
       // A turn the founder started themselves answers what the thread asked them,
       // and is the moment to brief an owner that predates owners.
       const unbriefed = engine.unbriefedOwner(thread.id);
-      if (!unbriefed && !engine.awaitingFounder(thread.id)) return;
+      if (!unbriefed && !engine.awaitingFounder(thread.id) && !engine.isTicketThread(thread.id)) return;
       const [latest] = await bb.sdk.threads.events.list({ threadId: thread.id, types: ["client/turn/requested"], order: "desc", limit: "1" });
       // A thread's opening prompt is recorded as the user's even when a plugin
       // spawned it, so "no plugin behind it" is part of the test.
       const request = latest as { createdAt?: number; data?: { initiator?: string; senderThreadId?: string | null; originPluginId?: string | null; input?: unknown } } | undefined;
       if (request?.data?.initiator !== "user" || request.data.senderThreadId != null || request.data.originPluginId != null) return;
+      // A ticket they are talking to runs now, whatever memory or slots say.
+      await engine.onFounderTurn(thread.id);
       if (repliedEntries(request.data.input).size === 0) await engine.onFounderMessage(thread.id, request.createdAt);
       if (unbriefed) await engine.briefOwner(thread.id);
     });
@@ -904,6 +1250,12 @@ const toolResult = async (work: () => Promise<string>) => {
             .max(300)
             .optional()
             .describe("Only when nothing on screen changed (they are checking behaviour, not looks): why there is no before/after image."),
+          since_last: z
+            .string()
+            .min(1)
+            .max(1500)
+            .optional()
+            .describe("Required after they sent notes on this ticket's check: for each of their notes, what you changed (or why not), then anything from the earlier steps they have not told you about yet and should still check. Shown first, as a reply to them."),
         })
         .refine((check) => check.before_after !== undefined || check.no_screenshots !== undefined, {
           message: "Attach the side-by-side before/after image of the changed screens (before_after), or say why there is none (no_screenshots).",
@@ -931,6 +1283,12 @@ const toolResult = async (work: () => Promise<string>) => {
         })
         .optional()
         .describe("Required from the ticket's last review stage: what changed, for the founder to read after it ships. Others may pass it to replace an earlier note."),
+      report: z
+        .string()
+        .min(1)
+        .max(500)
+        .optional()
+        .describe("Experiment tickets only: the absolute path of the finished report. Required when the build completes; the factory sends it to the Architect, who recommends what comes next."),
       rereview: z
         .boolean()
         .optional()
@@ -949,8 +1307,12 @@ const toolResult = async (work: () => Promise<string>) => {
                 account: founder_check.account,
                 steps: founder_check.steps,
                 noScreenshots: founder_check.no_screenshots,
+                sinceLast: founder_check.since_last,
                 screenshots: await Promise.all([...(founder_check.before_after === undefined ? [] : [founder_check.before_after]), ...(founder_check.screenshots ?? [])].map((path) => storeScreenshot(projectId, path))),
               };
+        if (input.report !== undefined && (!isAbsolute(input.report.trim()) || !existsSync(input.report.trim()))) {
+          throw new FactoryError(`Report ${input.report}: give the absolute path of a report file that exists, so the Architect can open it.`);
+        }
         return engine.stageDone(threadId, { ...input, founderCheck, founderCheckWithdrawn: founder_check_withdrawn, changeNote: change_note });
       }),
   });
@@ -989,12 +1351,18 @@ const toolResult = async (work: () => Promise<string>) => {
         .optional()
         .describe("todo and test only: the test account and password, such as '1006@t.qa / pw' (email at most 20 characters)."),
       steps: z.array(z.string().min(1).max(300)).max(12).optional().describe("todo and test only: what to do, one action per step, and what they should see."),
+      files: z.array(z.string().min(1).max(500)).max(6).optional().describe("Absolute paths of mockups, prototypes or other files they should open. Each becomes a link they can tap, on their phone too. Never write a file path in the text instead."),
+      urgent: z
+        .boolean()
+        .optional()
+        .describe("Also ping them in Slack. Only when users are hurt now, or soon, and only they can act: a key or account to renew, credit to top up, a rollback to approve. Never for routine decisions, tests or anything that can wait for their next look at the inbox."),
     }),
-    execute: (input, { threadId }) =>
+    execute: ({ urgent, ...input }, { threadId }) =>
       toolResult(async () => {
         const entry = await engine.ask(threadId, input);
         if (entry.id === "") return "Sent to this ticket's issue owner, who will either answer you or take it to the founder. The reply arrives in this thread. End your turn now.";
-        return `Asked (${entry.id}). The founder's answer will arrive in the thread it concerns. If you are a standing agent and it gets settled in conversation instead, close it with factory_close_ask. End your turn now.`;
+        const pinged = urgent === true ? ` ${await pingSlack(`Urgent from the Factory: ${input.question}${input.context ? `\n${input.context}` : ""}\nIt is in your Factory inbox.`)}` : "";
+        return `Asked (${entry.id}).${pinged} The founder's answer will arrive in the thread it concerns. If you are a standing agent and it gets settled in conversation instead, close it with factory_close_ask. End your turn now.`;
       }),
   });
 
@@ -1066,7 +1434,8 @@ const toolResult = async (work: () => Promise<string>) => {
     presentation: { label: { pending: "Marking the stage as waiting", completed: "Marked the stage as waiting" } },
     parameters: z.object({
       reason: z.string().min(1).max(300).describe('What you are waiting for and from whom, e.g. "code review of the F/G delta, started by the owner".'),
-      expected_minutes: z.number().int().positive().max(600).optional().describe("Roughly how long until it should be done; the factory checks on you ten minutes after that."),
+      // Two weeks: a 600-minute cap made a stage waiting for a scheduled export two days off get nudged every ten hours.
+      expected_minutes: z.number().int().positive().max(14 * 24 * 60).optional().describe("Minutes until it should be done, up to two weeks; for a scheduled time, count the minutes until then. The factory checks on you ten minutes after that."),
     }),
     execute: ({ reason, expected_minutes }, { threadId }) => toolResult(() => engine.wait(threadId, reason, expected_minutes ?? null)),
   });
@@ -1138,7 +1507,7 @@ const toolResult = async (work: () => Promise<string>) => {
 
   // ------------------------------------------------------------ ticket tools
   //
-  // The project's tickets, as files in its tickets folder (founder).
+  // The project's tickets, as files in its tickets folder.
   // Same operations as `bb solo-factor ticket …`.
 
   bb.agents.registerTool({
@@ -1297,7 +1666,7 @@ const toolResult = async (work: () => Promise<string>) => {
       };
     }
     // Any other thread in a project with a factory (a side thread they start,
-    // Experiments & Research) can reach the standing agents (founder).
+    // Experiments & Research) can reach the standing agents.
     if (store.hasConfig(context.project.id)) {
       return { tools: ["factory_message", "factory_status", ...(ticketTools.length > 0 ? ["factory_ticket_read"] : [])], skills: ["factory-contacts"] };
     }
@@ -1367,7 +1736,7 @@ const toolResult = async (work: () => Promise<string>) => {
           ? projectId
           : (projects[0]?.id ?? null);
       if (selected === null) {
-        return { projects, projectId: null, config: DEFAULT_CONFIG, items: [], inbox: [], agents: [], memoryFiles: [] };
+        return { projects, projectId: null, config: DEFAULT_CONFIG, items: [], inbox: [], agents: [], memoryFiles: [], hostId: null, usage: engine.usageSnapshot() as FactoryState["usage"] };
       }
       const config = store.getConfig(selected);
       return {
@@ -1379,6 +1748,8 @@ const toolResult = async (work: () => Promise<string>) => {
         inbox: store.listInbox({ status: "open" }),
         agents: Object.keys(config.agents).map((agentId) => store.getAgent(selected, agentId)),
         memoryFiles: await memoryFiles(selected, config),
+        hostId: await localHostId().catch(() => null),
+        usage: engine.usageSnapshot() as FactoryState["usage"],
       };
     },
     async catalog({ projectId }) {
@@ -1411,6 +1782,20 @@ const toolResult = async (work: () => Promise<string>) => {
         bb.log.warn(`catalog: ${messageOf(error)}`);
         return { providers: [], models: [] };
       }
+    },
+    signIns() {
+      return signIns();
+    },
+    startDroidLogin() {
+      droidLogin.start();
+      return signIns();
+    },
+    async saveSlackLink({ url }) {
+      const link = (url ?? "").trim();
+      if (link === "") await bb.storage.kv.delete(SLACK_KEY);
+      else if (!/^https:\/\/hooks\.slack\.com\//.test(link)) throw new Error("That is not a Slack incoming webhook link (it starts with https://hooks.slack.com/).");
+      else await bb.storage.kv.set(SLACK_KEY, link);
+      return signIns();
     },
     saveConfig({ projectId, config }) {
       const saved = store.setConfig(projectId, config);
@@ -1528,16 +1913,121 @@ const toolResult = async (work: () => Promise<string>) => {
       }
       throw new TicketError("Say where it goes: before, after, or up, down, top or bottom.");
     },
+    ticketStats: async ({ itemId }) => {
+      const item = store.getItem(itemId);
+      if (item === null) return null;
+      // The ticket's own stage threads: every binding, plus the latest thread per stage.
+      const stageOf = new Map<string, string | null>();
+      for (const binding of store.bindingsForItem(item.id)) if (binding.agentId === null) stageOf.set(binding.threadId, binding.stage);
+      for (const [stage, threadId] of Object.entries(item.threads)) stageOf.set(threadId, stage);
+      // bb serves at most 100 events a page; a larger limit is refused outright.
+      const turnEventsOf = async (threadId: string, types: NonNullable<Parameters<typeof bb.sdk.threads.events.list>[0]["types"]> = ["turn/started", "turn/completed"]) => {
+        const all: Awaited<ReturnType<typeof bb.sdk.threads.events.list>> = [];
+        try {
+          for (let page = 0; page < 200; page++) {
+            const last = all.at(-1);
+            const batch = await bb.sdk.threads.events.list({ threadId, types, order: "asc", limit: "100", ...(last ? { afterSeq: String(last.seq) } : {}) });
+            all.push(...batch);
+            if (batch.length < 100) break;
+          }
+        } catch (error) {
+          bb.log.warn(`ticket stats: turn events for ${threadId} unreadable: ${messageOf(error)}`);
+        }
+        return all;
+      };
+      const facts = await Promise.all(
+        [...stageOf].map(async ([threadId, stage]) => {
+          const sessions = (await turnEventsOf(threadId, ["thread/identity"])).flatMap((event) =>
+            event.type === "thread/identity" ? [event.data.providerThreadId] : []);
+          const turnEvents = await turnEventsOf(threadId);
+          const turns = pairTurns(turnEvents.map((event) => ({ type: event.type === "turn/started" ? ("start" as const) : ("end" as const), at: event.createdAt })));
+          const wakes = (await turnEventsOf(threadId, ["client/turn/requested"])).flatMap((event) => {
+            if (event.type !== "client/turn/requested") return [];
+            const data = event.data as { initiator?: string; originPluginId?: string | null; input?: { type?: string; text?: string }[] };
+            const text = data.input?.find((part) => part.type === "text")?.text ?? "";
+            return [{ at: event.createdAt, kind: wakeKind(data.initiator, data.originPluginId, text) }];
+          });
+          return { stage, sessions, turns, wakes } satisfies ThreadFacts;
+        }),
+      );
+      const scan = facts.some((fact) => fact.sessions.length) ? await usageForPage() : null;
+      const summary = summarize(facts, Date.now(), scan && "sessions" in scan ? scan : null);
+      if (scan && "kind" in scan) summary.usageState = "reading";
+      const startsOf = (stage: string) => facts.filter((fact) => fact.stage === stage).flatMap((fact) => fact.turns.map((turn) => turn.start));
+      const planStarts = startsOf("plan-review");
+      const ends = facts.flatMap((fact) => fact.turns.map((turn) => turn.end ?? 0));
+      const finished = item.status === "done" || item.status === "archived";
+      const ticket = (() => {
+        try {
+          return tickets.forProject(item.projectId).get(item.key);
+        } catch {
+          return null;
+        }
+      })();
+      const planReviewStartedAt = planStarts.length === 0 ? null : Math.min(...planStarts);
+      const finishedAt = finished && ends.length > 0 ? Math.max(...ends) : null;
+      const firstStart = facts.flatMap((fact) => fact.turns.map((turn) => turn.start));
+      const from = planReviewStartedAt ?? (firstStart.length > 0 ? Math.min(...firstStart) : null);
+      const filedAt = ticket ? await tickets.forProject(item.projectId).filedAt(ticket.key, ticket.created ?? null).catch(() => null) : null;
+      return {
+        filed: ticket?.created ?? null,
+        filedAt,
+        planReviewStartedAt,
+        finishedAt,
+        merged: finished && item.pr !== null,
+        ...summary,
+        time: from === null ? {} : explainTime(facts, from, finishedAt ?? Date.now()),
+      };
+    },
+    performance: async ({ projectId }) => {
+      const scan = await usageForPage();
+      if ("kind" in scan) return scan;
+      if ("problem" in scan) return { kind: "problem" as const, message: scan.problem };
+      const config = store.getConfig(projectId);
+      const folder = await projectFolder(projectId);
+      const problems: string[] = [];
+      if (scan.failed.length > 0) problems.push(`${scan.failed.length} agent ${scan.failed.length === 1 ? "log" : "logs"} could not be read, so tokens are a little low.`);
+      const bindings = store.projectBindings(projectId);
+      const agentSessions = new Set<string>();
+      await Promise.all(
+        bindings.filter((binding) => binding.agentId !== null).map(async ({ threadId }) => {
+          const events = await bb.sdk.threads.events.list({ threadId, types: ["thread/identity"], order: "desc", limit: "100" }).catch(() => []);
+          for (const event of events) if (event.type === "thread/identity") agentSessions.add(event.data.providerThreadId);
+        }),
+      );
+      const listed = async <T>(command: string, parse: (output: string) => T, what: string): Promise<T | null> => {
+        if (command.trim() === "" || folder === "") return null;
+        return new Promise((resolve) => {
+          execFile("/bin/sh", ["-c", command], { cwd: folder, timeout: 30_000, maxBuffer: 1 << 20 }, (error, stdout) => {
+            if (error !== null) problems.push(`${what} could not be read.`);
+            resolve(error === null ? parse(String(stdout)) : null);
+          });
+        });
+      };
+      const [fixes, qa] = await Promise.all([
+        listed(config.fixesCommand, parseFixes, "The list of user fixes"),
+        listed(config.qaSpendCommand, parseQaSpend, "Dev QA spend"),
+      ]);
+      const page = buildPerformance({
+        scan,
+        projectFolder: basename(folder),
+        keyPrefix: config.ticketKeyPrefix.trim(),
+        agentSessions,
+        ticketOfThread: new Map(bindings.flatMap(({ threadId, key }) => (key === null ? [] : [[threadId, key] as const]))),
+        tickets: tickets.enabled(projectId) ? tickets.forProject(projectId).list().tickets.map(({ key, title, type, status, closed, pr }) => ({ key, title, type, status, closed: closed ?? null, pr: pr ?? null })) : [],
+        fixes,
+        qa,
+        problems,
+        now: new Date(),
+      });
+      return { kind: "page" as const, page };
+    },
     ticketCost: async ({ itemId }) => {
       const item = store.getItem(itemId);
       if (item === null) return { text: null };
       const command = store.getConfig(item.projectId).ticketCostCommand.trim();
       if (command === "") return { text: null };
-      const project = (await bb.sdk.projects.list()).find((candidate) => candidate.id === item.projectId) as
-        | { sources?: { path?: string; isDefault?: boolean }[] }
-        | undefined;
-      const sources = project?.sources ?? [];
-      const cwd = (sources.find((source) => source.isDefault === true) ?? sources[0])?.path ?? "";
+      const cwd = await projectFolder(item.projectId);
       if (cwd === "") return { text: null };
       const output = await new Promise<string>((resolve) => {
         execFile("/bin/sh", ["-c", `${command} "$1"`, "ticket-cost", item.key], { cwd, timeout: 30_000, maxBuffer: 1 << 16 }, (error, stdout) => {
@@ -1578,6 +2068,16 @@ const toolResult = async (work: () => Promise<string>) => {
         const hostPath = typeof config?.dataDir === "string" ? join(config.dataDir, "attachments", entry.projectId, shot.path) : null;
         return { ...shot, hostId: config?.primaryHostId ?? null, hostPath: hostPath !== null && existsSync(hostPath) ? hostPath : null };
       });
+    },
+    attachmentLocation: async ({ projectId, path }) => {
+      const config = await bb.sdk.system.config().catch(() => null);
+      const hostId = config?.primaryHostId ?? null;
+      if (typeof config?.dataDir !== "string") return { hostId, hostPath: null };
+      // Only a file inside that project's attachments folder.
+      const root = resolve(config.dataDir, "attachments", projectId);
+      const hostPath = resolve(root, path);
+      const inside = hostPath.startsWith(root + sep) && resolve(config.dataDir, "attachments") === dirname(root);
+      return { hostId, hostPath: inside && existsSync(hostPath) ? hostPath : null };
     },
     dismiss: ({ entryId }) => engine.dismiss(entryId),
     retry: ({ entryId }) => engine.retry(entryId),
@@ -1630,7 +2130,7 @@ const SKILLS = new Set(["solo-factor", "factory-architect", "factory-issue-owner
  * skill to use instead.
  */
 const PROCESS_SKILLS = ["factory-debug", "factory-plan", "factory-review-plan", "factory-build", "factory-review-code", "factory-ship", "factory-tracker"];
-/** Deciding the lanes belongs to standing agents (the Architect); stage threads only run the light refresh their skills name. */
+/** Deciding the lanes belongs to standing agents; stage threads only run the light refresh their skills name. */
 const SEQUENCE_SKILL = "factory-sequence";
 /** Setting the factory up in a project. Any standing agent may be the one the founder starts with. */
 const ONBOARDING_SKILL = "factory-onboarding";

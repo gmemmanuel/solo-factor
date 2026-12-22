@@ -6,12 +6,12 @@
 // tests can drive every rule. File access lives in ticketStore.ts.
 import { z } from "zod";
 
-export const TICKET_TYPES = ["feature", "improvement", "bug", "small-bug", "chore"] as const;
+export const TICKET_TYPES = ["feature", "improvement", "bug", "small-bug", "chore", "experiment"] as const;
 export const TICKET_STATUSES = ["backlog", "filed", "later", "done", "canceled"] as const;
 export const TICKET_PRIORITIES = ["urgent", "high", "normal", "low"] as const;
 /**
  * A ticket's backlog category (stored as `shelf`): one of the project's
- * configured backlog categories (founder), e.g. ideas, product,
+ * configured backlog categories, e.g. ideas, product,
  * bugs. Required while a ticket is in the backlog; the backlog's columns are
  * the categories, in the configured order.
  */

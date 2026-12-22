@@ -15,7 +15,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, cpSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { deflateSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
@@ -45,8 +45,14 @@ const env = {
   BB_SERVER_URL: `http://127.0.0.1:${PORT}`,
   BB_DATA_DIR: dataDir,
   // The scenarios escalate twice-stopped threads at once; the grace has unit tests.
+      SOLO_FACTOR_DOCKER: "off", // this server shares the real Mac: never stop or quit its Docker
   SOLO_FACTOR_STALL_GRACE_MS: "0",
   SOLO_FACTOR_BACKGROUND_POLL_MS: "2000",
+  // Never the real agents' logs: the Performance page reads invented ones.
+  SOLO_FACTOR_USAGE_HOME: process.env.LIVE_USAGE_HOME ?? join(work, "usage-home"),
+  // Never the real Mac's: just after a restart it had over 90% free, so the ticket
+  // that must wait for memory started.
+  SOLO_FACTOR_MEMORY_FREE_PERCENT: "80",
   SOLO_FACTOR_ASSESS_DIR: join(work, "assessments"),
   BB_HOST_DAEMON_PORT: String(DAEMON_PORT),
 };
@@ -106,15 +112,25 @@ function prepareEchoProvider() {
   sh("npm", ["install", "--no-audit", "--no-fund"], { cwd: echoDir });
 }
 
-/** Simulate a structured subscription failure without using a real account. */
-function installQuotaFixture() {
+/** Simulate a subscription failure and a running turn without a real account. */
+function installEchoFixtures() {
   const bridge = join(echoDir, "src", "provider-bridge.ts");
-  const source = readFileSync(bridge, "utf8");
+  let source = readFileSync(bridge, "utf8");
   const trigger = "factory-test-subscription-limit";
-  if (source.includes(trigger)) return;
+  const holdTrigger = "factory-test-hold-running-turn";
   const marker = "  session.turnsEchoed += 1;";
   if (!source.includes(marker)) throw new Error("The echo provider no longer exposes the fixture's injection point.");
-  writeFileSync(bridge, source.replace(marker, `  const firstAssessorAttempt = prompt.includes("p-quota-live") && session.turnsEchoed === 0;
+  if (!source.includes(holdTrigger)) {
+    source = source.replace(marker, `  if (prompt.includes("${holdTrigger}")) {
+    deltas.push({ kind: "turn.open" });
+    emitDeltas(session.threadId, deltas);
+    return;
+  }
+
+${marker}`);
+  }
+  if (!source.includes(trigger)) {
+    source = source.replace(marker, `  const firstAssessorAttempt = prompt.includes("p-quota-live") && session.turnsEchoed === 0;
   if (prompt === "${trigger}" || firstAssessorAttempt) {
     if (firstAssessorAttempt) session.turnsEchoed += 1;
     deltas.push({ kind: "turn.open" },
@@ -130,7 +146,9 @@ function installQuotaFixture() {
     return;
   }
 
-${marker}`));
+${marker}`);
+  }
+  writeFileSync(bridge, source);
 }
 
 /** A Chromium to drive the page with: Playwright's cached one, else Chrome. */
@@ -146,7 +164,7 @@ function findBrowser() {
   return [...cached, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find((path) => existsSync(path)) ?? null;
 }
 // A disk clean-up empties Playwright's cache; the browser checks then failed
-// and the run stopped at 44 of 93 (27 Nov 2026). Install it once and look again.
+// and the run stopped at 44 of 93. Install it once and look again.
 let browserInstallTried = false;
 const findOrInstallBrowser = () => {
   const found = findBrowser();
@@ -219,14 +237,14 @@ async function runButtonChecks(entry, otherThread = null) {
     // A green dot on Board while a ticket is moving: queue one in its own lane, then take it out.
     bb(["solo-factor", "enqueue", "LIVE-9", "Moving ticket", "--lane", "Dots", "--pipeline", "reviewed", "--project", project]);
     // The echo agent ends its turn at once, so the ticket moves only briefly: read the dot when it shows.
-    const sawMoving = await page.waitForFunction(() => (document.querySelector('[data-testid="sidebar-navigation-rail"] button[aria-label^="Board"]')?.getAttribute("aria-label") ?? "").endsWith(" moving"), null, { timeout: 15_000, polling: 100 }).then(() => true, () => false);
+    const sawMoving = await page.waitForFunction(() => (document.querySelector('[data-testid="sidebar-navigation-rail"] button[aria-label^="Board"]')?.getAttribute("aria-label") ?? "").endsWith(" in flight"), null, { timeout: 15_000, polling: 100 }).then(() => true, () => false);
     const lanesDot = await page.evaluate(() => {
       const button = document.querySelector('[data-testid="sidebar-navigation-rail"] button[aria-label^="Board"]');
       const dot = button?.querySelector("[data-nav-rail-badge] span") ?? button?.querySelector("[data-nav-rail-badge]");
       return { label: button?.getAttribute("aria-label") ?? "", color: dot ? getComputedStyle(dot).backgroundColor : null };
     });
     const movingNow = sawMoving ? 1 : 0;
-    check("Board shows a green dot while a ticket is moving", movingNow > 0 && lanesDot.label.endsWith(" moving") && lanesDot.color === "rgb(16, 185, 129)", JSON.stringify({ movingNow, ...lanesDot }));
+    check("Board shows a green in-flight count while a ticket is moving", movingNow > 0 && lanesDot.label.endsWith(" in flight") && lanesDot.color === "rgb(16, 185, 129)", JSON.stringify({ movingNow, ...lanesDot }));
     bb(["solo-factor", "cancel", "LIVE-9", "--project", project]);
     // The reply row reads + | Send back | Dismiss; Run and Open thread sit at the panel's bottom right.
     const panel = page.locator('[data-testid="inbox-panel"]');
@@ -256,9 +274,14 @@ async function runButtonChecks(entry, otherThread = null) {
     const edge = await box('[data-testid="inbox-panel-resize"]');
     await page.mouse.move(edge.x + edge.width / 2, edge.y + 200);
     await page.mouse.down();
+    // Mid-drag and after it, bb's text stays selectable: a page-wide user-select:none left
+    // everything unselectable when a drag's end was missed.
+    const selectable = () => page.evaluate(() => getComputedStyle(document.body).userSelect !== "none");
     await page.mouse.move(edge.x + edge.width / 2 - 100, edge.y + 200, { steps: 5 });
+    const selectableMidDrag = await selectable();
     await page.mouse.move(edge.x + edge.width / 2 - 200, edge.y + 200, { steps: 5 });
     await page.mouse.up();
+    check("resizing the panel never turns off text selection for the page", selectableMidDrag && (await selectable()));
     const wider = (await panel.boundingBox()).width;
     await page.reload();
     await panel.locator('[data-testid="inbox-entry"]').waitFor({ timeout: 30_000 });
@@ -305,6 +328,9 @@ async function runButtonChecks(entry, otherThread = null) {
     const mark = page.getByLabel("Run is up in this workspace").first();
     const marked = await mark.waitFor({ state: "attached", timeout: 15_000 }).then(() => true, () => false);
     check("the sidebar marks a workspace whose Run is up", marked);
+    const openLink = page.locator('[data-testid="inbox-run-open"]').first();
+    const linkShown = await openLink.waitFor({ timeout: 15_000 }).then(() => openLink.getAttribute("href"), () => null);
+    check("while the Run is up the inbox offers the link it left, to open or copy", linkShown === "factory-dev://expo-development-client/?url=42" && (await page.locator('[data-testid="inbox-run-copy"]').count()) > 0, String(linkShown));
     await page.screenshot({ path: join(work, "run-button.png") });
 
     // While it is up the same button stops it.
@@ -315,8 +341,19 @@ async function runButtonChecks(entry, otherThread = null) {
     check("pressing Stop ends the Run command", stopped === true);
     const cleared = await mark.waitFor({ state: "detached", timeout: 15_000 }).then(() => true, () => false);
     check("the mark clears when Run stops", cleared);
+    check("the link goes when the Run stops", await openLink.waitFor({ state: "detached", timeout: 15_000 }).then(() => true, () => false));
     const runLabel = await button.filter({ hasText: "Run" }).waitFor({ timeout: 15_000 }).then(() => true, () => false);
     check("the button reads Run again", runLabel);
+
+    // Terminal opens a shell in the ticket's own workspace, not the main checkout.
+    const shells = () => JSON.parse(bb(["terminal", "list", "--thread", entry.threadId, "--json"])).sessions.filter((s) => s.title === "Terminal" && s.status === "running");
+    await page.locator('[data-testid="inbox-terminal"]').first().click();
+    const shell = await until(() => shells()[0] ?? null);
+    const wsPath = JSON.parse(bb(["thread", "show", entry.threadId, "--json"])).environment?.path ?? null;
+    if (shell !== null) bb(["terminal", "send", shell.id, "--text", "pwd", "--enter"]);
+    const inWorkspace = shell === null || wsPath === null ? null : await until(() => (bb(["terminal", "output", shell.id]).split("\n").some((line) => line.trim() === wsPath || line.trim() === `/private${wsPath}`) ? true : null));
+    check("Terminal opens a shell in the ticket's workspace", inWorkspace === true, `${wsPath} | ${shell === null ? "no terminal" : bb(["terminal", "output", shell.id]).slice(-200)}`);
+    if (shell !== null) bb(["terminal", "close", shell.id]);
 
     // --- the other two pages
     // Shipping takes two presses.
@@ -332,15 +369,9 @@ async function runButtonChecks(entry, otherThread = null) {
     const headers = (await page.locator("thead th").allInnerTexts()).map((text) => text.trim());
     check("swimlane columns read Track, Next up, In Progress, Done", headers.join("|") === "Track|Next up|In Progress|Done", headers.join("|"));
     await page.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory-settings`);
-    const url = page.locator('[data-testid="ticket-url"]');
-    await url.waitFor({ timeout: 30_000 });
-    await url.fill("https://tracker.example/issue/{key}");
-    await url.press("Enter");
-    await page.waitForTimeout(1500);
+    const settings = await page.locator('[data-testid="sign-ins"]').waitFor({ timeout: 30_000 }).then(() => true, () => false);
     await page.screenshot({ path: join(work, "page-settings.png") });
-    await page.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory-lanes`);
-    const arrow = await page.locator('[data-testid="ticket-link"]:visible').first().waitFor({ timeout: 30_000 }).then(() => true, () => false);
-    check("settings has its own page, and a ticket link set there puts an arrow on each ticket", arrow);
+    check("settings has its own page, with the roles and sign-ins", settings && (await page.locator('[data-testid="role"]').count()) > 0);
     await page.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory`);
     await openTile("LIVE-1");
 
@@ -354,12 +385,17 @@ async function runButtonChecks(entry, otherThread = null) {
     check("the reply box grows as the founder types more lines", grew === true);
     writeFileSync(join(work, "shot.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64"));
     await gateCard().locator('[data-testid="inbox-attach-input"]').setInputFiles(join(work, "shot.png"));
-    const attached = await page.locator('[data-testid="inbox-attachments"]').getByText("shot.png").waitFor({ timeout: 15_000 }).then(() => true, () => false);
-    check("a picture can be attached to the reply", attached);
+    const attached = await page.locator('[data-testid="inbox-attachment-open"] img').first().waitFor({ timeout: 15_000 }).then(() => true, () => false);
+    check("a picture can be attached to the reply, shown as a numbered thumbnail", attached && (await page.locator('[data-testid="inbox-attachment-open"]').first().innerText()).trim() === "1");
+    // They review what they attached before sending it.
+    await page.locator('[data-testid="inbox-attachment-open"]').first().click();
+    const attachmentShown = await page.locator('[data-testid="check-image-viewer"] img').first().waitFor({ timeout: 15_000 }).then(() => true, () => false);
+    await page.screenshot({ path: join(work, "reply-attachment-open.png") });
+    check("clicking an attached picture opens it full size beside the inbox, before sending", attachmentShown);
     await page.reload();
     await openTile("LIVE-1");
     const kept = await until(async () => ((await gateCard().locator('[data-testid="inbox-reply"]').inputValue().catch(() => "")).includes("spacing under it") ? true : null), 20_000);
-    const keptFile = (await page.locator('[data-testid="inbox-attachments"]').getByText("shot.png").count()) > 0;
+    const keptFile = (await page.locator('[data-testid="inbox-attachment-open"]').count()) > 0;
     check("the draft and its attachment survive leaving the page", kept === true && keptFile);
     await page.locator('[data-testid="inbox-panel"] [data-testid="inbox-open-thread"]').click();
     const composer = page.getByText("The spacing under it is too tight.").first();
@@ -385,7 +421,7 @@ async function runButtonChecks(entry, otherThread = null) {
     const card = page.locator('[data-testid="inbox-entry"]').filter({ hasText: stalled.question });
     await card.locator('[data-testid="inbox-reply"]').fill("Carry on from the last step.");
     await card.locator('[data-testid="inbox-attach-input"]').setInputFiles(join(work, "shot.png"));
-    await card.locator('[data-testid="inbox-attachments"]').getByText("shot.png").waitFor({ timeout: 15_000 });
+    await card.locator('[data-testid="inbox-attachment-open"] img').first().waitFor({ timeout: 15_000 });
     await page.screenshot({ path: join(work, "reply-box.png") });
     await card.getByRole("button", { name: "Send", exact: true }).click();
     const delivered = await until(() => (lastMessage(stalled.threadId).includes("Carry on from the last step.") ? true : null));
@@ -431,7 +467,7 @@ async function runButtonChecks(entry, otherThread = null) {
 }
 
 /** The founder uses bb on his phone too: every Factory surface at phone width. */
-/** The Board's rail badge counts finished tickets waiting to be archived (founder, 5 Dec 2026). */
+/** The Board's rail badge counts finished tickets waiting to be archived. */
 async function boardBadgeCheck() {
   const executablePath = findOrInstallBrowser();
   if (executablePath === null) return check("the Board badge counts finished tickets to archive", false, "No Chromium found.");
@@ -448,6 +484,17 @@ async function boardBadgeCheck() {
     const drawn = await page.locator(`${selector} [data-nav-rail-badge]`).innerText().catch(() => "");
     await page.locator(selector).screenshot({ path: join(work, "board-badge.png") }).catch(() => undefined);
     check("the Board badge counts finished tickets to archive", typeof label === "string" && /\d/.test(drawn), JSON.stringify({ label, drawn }));
+    // Give bb's real button two-digit counts, as its own rail would write them.
+    const full = await page.evaluate((sel) => {
+      const button = document.querySelector(sel);
+      const pill = button?.querySelector('[data-nav-rail-badge="count"] > span');
+      if (!button || !pill) return null;
+      button.setAttribute("aria-label", "Board, 12 finished to archive, 11 in flight");
+      pill.textContent = "9+";
+      return { inFlight: getComputedStyle(pill, "::after").content, hidden: getComputedStyle(pill).fontSize, finished: getComputedStyle(button, "::after").content };
+    }, selector);
+    await page.locator(selector).screenshot({ path: join(work, "board-badge-full.png") }).catch(() => undefined);
+    check("the Board badge shows full numbers above nine", full?.inFlight === '"11"' && full.hidden === "0px" && full.finished === '"12"', JSON.stringify(full));
   } finally {
     await browser.close();
   }
@@ -476,6 +523,16 @@ async function phoneChecks(architectId) {
     await page.screenshot({ path: join(work, "phone-change-note.png") });
     const box = await panel.boundingBox();
     check("What changed opens a panel that fills a phone screen and shows before, after and why", box !== null && box.width >= 380 && (await panel.innerText()).includes("It says Welcome back."));
+    const took = page.locator('[data-testid="change-note-took"]');
+    const tookText = await took.waitFor({ timeout: 15_000 }).then(() => took.innerText(), () => "");
+    check("What changed prices the build log and marks incomplete coverage", /Agents worked (under a minute|\d+ (min|h))/.test(tookText) && /2\.0M tokens:/.test(tookText) && tookText.includes("$8.00") && tookText.includes("Some logs are missing"), tookText.slice(0, 200));
+    const usageRows = await took.locator("table").first().locator("tr").evaluateAll(rows =>
+      rows.map(row => Array.from(row.cells, cell => cell.textContent.trim())));
+    const missingStages = usageRows.filter(([name]) => name !== "Build");
+    check("Partial totals warn about missing logs and leave missing stage usage blank",
+      tookText.includes("totals may be low") && tookText.includes("API list prices") &&
+      usageRows.some(([name, , tokens, price]) => name === "Build" && tokens === "2.0M" && price === "$8.00") &&
+      missingStages.length > 0 && missingStages.every(([, , tokens, price]) => tokens === "" && price === ""), JSON.stringify(usageRows));
     await page.keyboard.press("Escape");
     // On a desktop window the panel starts below bb's page header; nothing covers its title.
     const desk = await browser.newPage({ viewport: { width: 1400, height: 900 } });
@@ -537,6 +594,32 @@ async function phoneChecks(architectId) {
       return role.waitForReset && role.fallbackModel === "echo-1" && role.fallbackReasoningLevel === "high" ? true : null;
     });
     check("Wait for reset can be saved with a backup model and backup effort", savedPolicy === true);
+    // Model 1 and model 2, with the founder choosing which one runs.
+    const observerRow = persistent.getByRole("row").filter({ has: desk.getByText("Observer", { exact: true }) });
+    await observerRow.locator('[data-testid="role-active-2"]').click();
+    const onSecond = await until(() => (JSON.parse(bb(["solo-factor", "config", "--project", project])).roles.observer.useModel2 === true ? true : null));
+    const architectTwo = persistent.getByRole("row").filter({ has: desk.getByText("Architect", { exact: true }) }).locator('[data-testid="role-active-2"]');
+    check("a role switches to its model 2 from the settings, and one with no model 2 cannot", onSecond === true && await architectTwo.isDisabled()
+      && await observerRow.locator('[data-testid="role-active-2"]').getAttribute("aria-pressed") === "true");
+    await observerRow.locator('[data-testid="role-active-1"]').click();
+    const backOnFirst = await until(() => (JSON.parse(bb(["solo-factor", "config", "--project", project])).roles.observer.useModel2 === false ? true : null));
+    await desk.locator('[data-testid="roles-all-echo-agent"]').click();
+    const onAccount = await until(() => (JSON.parse(bb(["solo-factor", "config", "--project", project])).roles.observer.useModel2 === true ? true : null));
+    check("Everyone on one account runs each role on whichever of its models uses it", backOnFirst === true && onAccount === true);
+    // Every choice reads whole, with room for its arrow.
+    const clipped = await desk.getByRole("table").filter({ has: persistent }).evaluate((table) => {
+      const context = document.createElement("canvas").getContext("2d");
+      return [...table.querySelectorAll("select")].flatMap((select) => {
+        const style = getComputedStyle(select);
+        context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        const text = select.selectedOptions[0]?.textContent ?? "";
+        const room = select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        return context.measureText(text).width > room ? [`${select.getAttribute("aria-label")}: ${text}`] : [];
+      });
+    });
+    check("no choice in the roles table is cut off", clipped.length === 0, clipped.join("; "));
+    const overflow = await desk.getByRole("table").filter({ has: persistent }).evaluate((table) => table.parentElement.scrollWidth - table.parentElement.clientWidth);
+    check("the roles table fits the settings page without scrolling sideways", overflow <= 0, `${overflow}px too wide`);
     await desk.getByRole("table").filter({ has: persistent }).screenshot({ path: join(work, "desktop-agent-settings.png") });
     await desk.close();
     await page.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory`);
@@ -600,6 +683,24 @@ async function phoneChecks(architectId) {
     const optionText = await page.locator('[data-follow-up-composer]').first().innerText().catch(() => "");
     await page.screenshot({ path: join(work, "banner-option.png") });
     check("picking B on a banner question puts its pill and the option in the composer", optionText.includes("Reply: Ship the greeting as is?") && optionText.includes("B. Hold it for copy review."), optionText.slice(0, 200));
+    // An FYI can be cleared from the agent's thread, not only from the inbox
+    //.
+    bb(["solo-factor", "fyi", "The nightly checks ran early.", "--context", "Nothing to do."], as(architectId));
+    await page.goto(`http://127.0.0.1:${PORT}/threads/${architectId}`);
+    const fyiRow = page.locator('[data-testid="inbox-banner"] li').filter({ hasText: "The nightly checks ran early." }).first();
+    const fyiShown = await fyiRow.waitFor({ timeout: 20_000 }).then(() => true, () => false);
+    const fyiHeading = await page.locator('[data-testid="inbox-banner"]').first().innerText().catch(() => "");
+    await page.screenshot({ path: join(work, "phone-banner-fyi.png") });
+    check("an FYI in an agent's thread shows a Got it button, and is counted as an FYI, not a question", fyiShown && (await fyiRow.locator('[data-testid="inbox-banner-got-it"]').count()) === 1 && fyiHeading.includes("1 FYI"), fyiHeading.slice(0, 120));
+    // An earlier check leaves a long entry open above it, so the FYI starts
+    // below the fold of the banner's own scroll, as it would for them.
+    const gotItButton = fyiRow.locator('[data-testid="inbox-banner-got-it"]');
+    await gotItButton.scrollIntoViewIfNeeded().catch(() => undefined);
+    await sleep(500);
+    const clickError = await gotItButton.click({ timeout: 10_000 }).then(() => "", (error) => String(error).slice(0, 200));
+    const fyiGone = await until(() => (status().inbox.some((e) => e.question === "The nightly checks ran early.") ? null : true), 20_000);
+    const fyiRowGone = await fyiRow.waitFor({ state: "detached", timeout: 10_000 }).then(() => true, () => false);
+    check("Got it in the thread clears the FYI from the inbox and the thread", fyiGone === true && fyiRowGone, `${clickError} ` + JSON.stringify(status().inbox.filter((e) => e.kind === "fyi").map((e) => [e.question, e.status])));
     // A standing agent's question stays open when he writes about something
     // else in its thread; the agent closes it once it is settled.
     bb(["thread", "tell", architectId, "Something else entirely.", "--mode", "auto"]);
@@ -609,6 +710,72 @@ async function phoneChecks(architectId) {
     if (stillOpen) bb(["solo-factor", "close", stillOpen.id], as(architectId));
     const cleared = await until(() => (status().inbox.some((e) => e.question.startsWith("Open the thread")) ? null : true));
     check("the agent closes its own question once settled", cleared === true);
+    // A mockup link in an inbox entry opens the file in bb, as it does in a
+    // thread. Agents write paths with spaces (Tickets/APP-1186 - .../V2.html),
+    // which ended the Markdown link, so the inbox showed raw text.
+    const mockDir = join(work, "Tickets", "APP-9 - a mockup folder", "mockups");
+    mkdirSync(mockDir, { recursive: true });
+    const mockPath = join(mockDir, "APP-9 Mockup V2.html");
+    writeFileSync(mockPath, "<!doctype html><title>mock</title><h1>factory-mockup-42</h1>");
+    // A path in the text is refused; it arrives as a file link.
+    bb(["solo-factor", "ask", "Does the V2 mockup match?", "--context", "V2 has the changes in.", "--file", mockPath, "--option", "Approve", "--option", "Redraw"], as(architectId));
+    await page.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory`);
+    const mockTile = page.locator('[data-testid="inbox-tile"]').filter({ hasText: "Does the V2 mockup match?" }).first();
+    await mockTile.click({ timeout: 30_000 }).catch(() => undefined);
+    const mockLink = page.locator('[data-testid="inbox-entry"] a').filter({ hasText: "APP-9 Mockup V2" }).first();
+    const linked = await mockLink.waitFor({ timeout: 15_000 }).then(() => true, () => false);
+    check("a mockup path with spaces in an inbox entry shows as a link", linked);
+    if (linked) await mockLink.click();
+    await page.waitForTimeout(2500);
+    await page.screenshot({ path: join(work, "inbox-mockup-link.png") });
+    const mockOpened = await page.evaluate(() => [...document.querySelectorAll("*")].some((el) => el.childElementCount === 0 && /APP-9 Mockup V2\.html/.test(el.textContent ?? "") && !el.closest('[data-testid="inbox-entry"]')));
+    check("clicking it opens the mockup in bb's file preview", mockOpened, page.url());
+    const mockAsk = status().inbox.find((e) => e.question === "Does the V2 mockup match?");
+    if (mockAsk) bb(["solo-factor", "close", mockAsk.id], as(architectId));
+    // A queued message on an agent's thread can be sent from a phone. bb's
+    // build scopes the plugin's utilities over embedded bb components, so a
+    // plugin-generated opacity-0 hid the row's Send button on touch screens.
+    bb(["thread", "send", architectId, "Mechanic, not panic", "--mode", "queue", "--send-at", "1h", "--json"]);
+    await page.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory-agents/architect`);
+    const queueToggle = page.getByRole("button", { name: "Toggle queued messages" }).first();
+    await queueToggle.waitFor({ timeout: 20_000 }).catch(() => undefined);
+    await queueToggle.tap().catch(() => undefined);
+    const rowActions = page.getByRole("button", { name: "Queued message 1 actions" }).first();
+    const actionsTapped = await rowActions.tap({ timeout: 5_000 }).then(() => true, () => false);
+    const sendNow = page.getByRole("button", { name: "Send queued message 1 now" }).first();
+    const sendTapped = actionsTapped && (await sendNow.tap({ timeout: 5_000 }).then(() => true, () => false));
+    await page.screenshot({ path: join(work, "phone-agents-queue.png") });
+    const sent = sendTapped && (await until(() => (JSON.parse(bb(["thread", "queue", "list", architectId, "--json"])).length === 0 ? true : null), 15_000)) === true;
+    check("on a phone the Agents page can open a queued message and send it now", sent, `actions ${actionsTapped}, send ${sendTapped}`);
+    // Every class bb's thread view uses must be generated by the plugin too
+    // (src/hostThreadClasses.txt), or the bug above returns in a new place.
+    bb(["thread", "send", architectId, "Another one", "--mode", "queue", "--send-at", "1h", "--json"]);
+    const seen = new Set();
+    const harvest = async (p) => (await p.evaluate(() => [...document.querySelectorAll("[data-thread-window], [data-thread-window] *")].flatMap((el) => (el.getAttribute("class") ?? "").split(/\s+/)).filter(Boolean))).forEach((t) => seen.add(t));
+    const wide = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    for (const p of [page, wide]) {
+      await p.goto(`http://127.0.0.1:${PORT}/threads/${architectId}`);
+      await p.getByRole("button", { name: "Toggle queued messages" }).first().waitFor({ timeout: 20_000 }).catch(() => undefined);
+      await harvest(p);
+      await p.getByRole("button", { name: "Toggle queued messages" }).first().click({ force: true }).catch(() => undefined);
+      await p.waitForTimeout(600);
+      await harvest(p);
+      await p.getByRole("button", { name: "Queued message 1 actions" }).first().click({ force: true }).catch(() => undefined);
+      await p.waitForTimeout(600);
+      await harvest(p);
+    }
+    await wide.close();
+    const listFile = join(root, "src", "hostThreadClasses.txt");
+    const listText = readFileSync(listFile, "utf8");
+    const listed = new Set(listText.split("\n").filter((line) => line && !line.startsWith("#")));
+    const missing = [...seen].filter((t) => !listed.has(t)).sort();
+    if (process.argv.includes("--write-thread-classes") && missing.length > 0) {
+      const header = listText.split("\n").filter((line) => line.startsWith("#") || line === "").slice(0, 9);
+      writeFileSync(listFile, [...header, ...[...new Set([...listed, ...seen])].sort()].join("\n") + "\n");
+      console.log(`  wrote ${missing.length} new classes to src/hostThreadClasses.txt; rebuild and run again`);
+    }
+    check("the plugin generates every class bb's thread view uses (src/hostThreadClasses.txt)", missing.length === 0, missing.length ? `missing ${missing.length}: ${missing.slice(0, 8).join(" ")}; refresh with --write-thread-classes` : "");
+    for (const queued of JSON.parse(bb(["thread", "queue", "list", architectId, "--json"]))) bb(["thread", "queue", "delete", architectId, queued.id]);
   } finally {
     await browser.close();
   }
@@ -653,11 +820,9 @@ async function ticketChecks(architectId) {
   }
   // Two filed tickets on the Board in a lane of their own: one the Factory starts, one waiting behind it.
   const runningKey = bb(["solo-factor", "ticket", "new", "--type", "feature", "--title", "Rest day nudges", "--priority", "high", "--project", project], as(architectId));
-  const waitingKey = bb(["solo-factor", "ticket", "new", "--type", "feature", "--title", "Race week taper card", "--priority", "normal", "--project", project], as(architectId));
+  const waitingKey = bb(["solo-factor", "ticket", "new", "--type", "feature", "--title", "Race week taper card", "--priority", "normal", "--blocked-by", runningKey, "--project", project], as(architectId));
   bb(["solo-factor", "enqueue", runningKey, "Rest day nudges", "--lane", "Panel", "--pipeline", "reviewed", "--project", project], as(architectId));
   bb(["solo-factor", "enqueue", waitingKey, "Race week taper card", "--lane", "Panel", "--pipeline", "reviewed", "--project", project], as(architectId));
-  // It waits on the first: lanes no longer hold it, and the room for one agent frees once the echo stage goes quiet.
-  bb(["solo-factor", "wait-set", waitingKey, "--on", runningKey, "--project", project], as(architectId));
   const executablePath = findOrInstallBrowser();
   if (executablePath === null) {
     check("the Backlog page works in a browser", false, "No Chromium found. Run: npx playwright install chromium");
@@ -809,7 +974,7 @@ async function ticketChecks(architectId) {
     const opened = await fromLanes.click({ timeout: 20_000 }).then(() => page.locator('[data-testid="ticket-panel"]').filter({ hasText: "Rest day nudges" }).waitFor({ timeout: 10_000 })).then(() => true, () => false);
     check("a Board card's key opens the ticket panel", opened);
     await page.locator('[data-testid="ticket-panel"] [data-testid="ticket-panel-close"]').click();
-    // Tapping the card itself, not its key, opens the same panel (founder, 29 Nov 2026).
+    // Tapping the card itself, not its key, opens the same panel.
     const boardCard = (key) => page.locator(`[data-testid="ticket"][data-key="${key}"]:visible`).first();
     const boardPanel = page.locator('[data-testid="ticket-panel"]');
     await boardCard(runningKey).locator("p").first().click({ timeout: 20_000 });
@@ -1105,6 +1270,60 @@ async function shots() {
   console.log(`Screenshots in ${dir}`);
 }
 
+/** The Performance page, from invented logs, tickets and fixes. */
+async function performanceChecks() {
+  const executablePath = findOrInstallBrowser();
+  if (executablePath === null) {
+    check("the Performance page works in a browser", false, "No Chromium found. Run: npx playwright install chromium");
+    return;
+  }
+  const ticketsDir = join(work, "performance-tickets");
+  sh(process.execPath, [join(root, "tests", "fixtures", "performance.mjs"), env.SOLO_FACTOR_USAGE_HOME, ticketsDir, basename(repoDir)]);
+  bb(["settings", "general", "onboardingCompletedAt", String(Date.now())]);
+  bb(["solo-factor", "tickets-config", "--path", ticketsDir, "--prefix", "PERF", "--project", project]);
+  bb(["solo-factor", "config", "--project", project, "--fixes-command", `node '${join(root, "tests", "fixtures", "performance.mjs")}' --fixes`]);
+  bb(["solo-factor", "config", "--project", project, "--qa-spend-command", `node '${join(root, "tests", "fixtures", "performance.mjs")}' --qa`]);
+  const { chromium } = await import("playwright-core");
+  const browser = await chromium.launch({ executablePath });
+  const url = `http://127.0.0.1:${PORT}/plugins/solo-factor/factory-performance`;
+  const totals = (page, id) => page.locator(`[data-testid="performance-${id}-column"]`).evaluateAll((all) => all.map((one) => Number(one.getAttribute("data-total"))));
+  const sum = (values) => values.reduce((total, value) => total + value, 0);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 1000 }, colorScheme: "light" });
+    await page.goto(url);
+    await page.locator('[data-testid="performance-merged"]').waitFor({ timeout: 30_000 }).catch(() => undefined);
+    await page.screenshot({ path: join(work, "desktop-performance.png"), fullPage: true });
+    const merged = await totals(page, "merged");
+    check("the Performance page counts merged tickets by week, and leaves out one closed without a pull request", merged.length === 12 && sum(merged) === 24, merged.join(","));
+    const spent = await totals(page, "tokens");
+    check("tokens are the project's sessions only", sum(spent) === 24 * 2_000_000 + 5_000_000, spent.join(","));
+    check("dev QA spend has its own chart, in dollars", sum(await totals(page, "qa")) === 41 * 1.25 + 21 * 3 + 20 * 2, (await totals(page, "qa")).join(","));
+    check("fixes to users' data have their own chart", sum(await totals(page, "fixes")) === 3);
+    await page.locator('[data-testid="performance-size"] button', { hasText: "Size" }).click();
+    check("the merged chart can be sized by tokens", sum(await totals(page, "merged")) === 24 * 2_000_000);
+    await page.locator('[data-testid="performance-merged-column"]').last().hover();
+    const tip = await page.locator('[data-testid="performance-merged-tooltip"]').innerText().catch(() => "");
+    check("a column says what it holds, and that this week is unfinished", /Week of/.test(tip) && /so far/.test(tip) && /merged/.test(tip), tip);
+    await page.screenshot({ path: join(work, "desktop-performance-size.png"), fullPage: true });
+    for (const [label, count] of [["Day", 21], ["Month", 12]]) {
+      await page.locator('[data-testid="performance-period"] button', { hasText: label }).click();
+      check(`${label.toLowerCase()} columns: ${count}`, (await totals(page, "tokens")).length === count);
+      await page.screenshot({ path: join(work, `desktop-performance-${label.toLowerCase()}.png`), fullPage: true });
+    }
+    const dark = await browser.newPage({ viewport: { width: 1400, height: 1000 }, colorScheme: "dark" });
+    await dark.goto(url);
+    await dark.locator('[data-testid="performance-merged"]').waitFor({ timeout: 30_000 }).catch(() => undefined);
+    await dark.screenshot({ path: join(work, "desktop-performance-dark.png"), fullPage: true });
+    const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await phone.goto(url);
+    await phone.locator('[data-testid="performance-merged"]').waitFor({ timeout: 30_000 }).catch(() => undefined);
+    await phone.screenshot({ path: join(work, "phone-performance.png"), fullPage: true });
+    check("the Performance page fits a phone", (await phone.locator('[data-testid="performance-merged"]').count()) === 1 && (await phone.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)));
+  } finally {
+    await browser.close();
+  }
+}
+
 async function main() {
   mkdirSync(work, { recursive: true });
   rmSync(dataDir, { recursive: true, force: true });
@@ -1117,14 +1336,14 @@ async function main() {
   // the marker only appears in the output if the command really ran.
   mkdirSync(join(repoDir, ".conductor"), { recursive: true });
   // pre_run: main's step, run before the workspace's command (APP-1057, 28 Nov 2026).
-  writeFileSync(join(repoDir, ".conductor", "settings.toml"), '[scripts]\npre_run = "./pre-run.sh"\n\n[scripts.run.run]\ncommand = "echo factory-run-$((40+2)) done=$RUN_PRE_RUN_DONE; sleep 600"\ndefault = true\n');
+  writeFileSync(join(repoDir, ".conductor", "settings.toml"), '[scripts]\npre_run = "./pre-run.sh"\n\n[scripts.run.run]\ncommand = "mkdir -p .context && echo \'factory-dev://expo-development-client/?url=42\' > .context/run-link; echo factory-run-$((40+2)) done=$RUN_PRE_RUN_DONE; sleep 600"\ndefault = true\n');
   writeFileSync(join(repoDir, "pre-run.sh"), '#!/bin/sh\necho "factory-prerun-$((6*7)) for $(basename "$1")"\n', { mode: 0o755 });
   sh("git", ["add", "."], { cwd: repoDir });
   sh("git", ["-c", "user.email=live@example.com", "-c", "user.name=Live", "commit", "-qm", "init"], { cwd: repoDir });
 
   console.log(`Preparing echo provider for bb ${bbVersion}…`);
   prepareEchoProvider();
-  installQuotaFixture();
+  installEchoFixtures();
   sh(bbBin, ["plugin", "build"], { cwd: root, env });
 
   // A server left over from an earlier `--keep` run would answer on the same
@@ -1181,6 +1400,9 @@ async function main() {
       return;
     }
 
+    await performanceChecks();
+    if (process.env.LIVE_PERFORMANCE_ONLY === "1") return;
+
     // --- standing agent
     bb(["solo-factor", "agent", "start", "architect", "--project", project]);
     const architect = await until(() => threads().find((t) => t.title === "Architect"));
@@ -1205,11 +1427,11 @@ async function main() {
     );
 
     // --- lanes
-    // Lanes no longer make a second ticket wait (5 Dec 2026); room for one agent does.
+    // Lanes no longer make a second ticket wait; room for one agent does.
     bb(["solo-factor", "config", "--project", project, "--max-running-stages", "1"]);
     bb(["solo-factor", "enqueue", "LIVE-1", "First in lane", "--lane", "Checkout", "--pipeline", "reviewed", "--project", project], as(architect.id));
     // The echo agent ends its turn at once and a stalled stage frees its slot, so
-    // whether LIVE-2 could start depended on timing (failed twice, 6 Dec 2026).
+    // whether LIVE-2 could start depended on timing (failed twice).
     // Holding new starts on memory until LIVE-1 reaches the founder's check makes it certain.
     bb(["solo-factor", "config", "--project", project, "--min-free-memory", "90"]);
     bb(["solo-factor", "enqueue", "LIVE-2", "Second in lane", "--lane", "Checkout", "--pipeline", "reviewed", "--project", project]);
@@ -1327,7 +1549,7 @@ async function main() {
     check("a visible change waits for the founder to try it before ship", Boolean(gate) && !ticket("LIVE-1").threads.ship);
     check("his check lives in the owner's thread", gate.threadId === owner.id);
     {
-      // The lane moved on past his check, so its In Progress column holds both tickets (founder, 28 Nov 2026).
+      // The lane moved on past their check, so its In Progress column holds both tickets.
       // Started (the echo agent never reports, so it may already show as stalled).
       const moving = await until(() => (ticket("LIVE-2") && ticket("LIVE-2").status !== "queued" ? true : null));
       const executablePath = findOrInstallBrowser();
@@ -1371,7 +1593,7 @@ async function main() {
         const asked = await question?.innerText({ timeout: 15_000 }).catch(() => "");
         const held = !ticket("LIVE-1").threads.ship && ticket("LIVE-1").status === "needs-founder";
         check("approving a build he never tried asks first and ships nothing yet", /Approve without trying it\?/.test(asked ?? "") && held, asked);
-        // The question takes the ship button's place and is on screen, not below the fold (28 Nov 2026).
+        // The question takes the ship button's place and is on screen, not below the fold.
         const box = await question?.boundingBox();
         const viewport = page?.viewportSize();
         check("the question replaces the ship button and is in view", (await approve?.count()) === 0 && box != null && viewport != null && box.y >= 0 && box.y + box.height <= viewport.height, JSON.stringify(box));
@@ -1389,7 +1611,7 @@ async function main() {
     const relayed = await until(() => (lastMessage(architect.id).includes("Units differ between plan and code.") ? true : null));
     check("a worker can message the architect", relayed === true);
 
-    // --- one broadcast reaches every running stage, ship included (Architect retro, 7 Dec 2026)
+    // --- one broadcast reaches every running stage, ship included (Architect retro)
     const broadcastSaid = bb(["solo-factor", "broadcast", "--project", project, "Dev QA now routes by grant."]);
     const heard = await until(() => (lastMessage(ship).includes("Dev QA now routes by grant.") ? true : null));
     check("a broadcast reaches the running ship stage", heard === true && broadcastSaid.includes("LIVE-1"), broadcastSaid.slice(0, 160));
@@ -1398,9 +1620,21 @@ async function main() {
     bb(["solo-factor", "done", "--outcome", "complete", "--summary", "Merged."], as(ship));
     check("the ticket finishes after its last stage", ticket("LIVE-1").status === "done");
     await boardBadgeCheck();
+    // Use the real echo thread identity and synthetic counts in the scratch home only.
+    if (!process.env.LIVE_USAGE_HOME) {
+      const log = JSON.parse(bb(["thread", "log", build, "--json", "--limit", "1000"]));
+      const rows = Array.isArray(log) ? log : log.events ?? log.items ?? [];
+      const sessionId = rows.find((event) => event.type === "thread/identity")?.data.providerThreadId;
+      if (!sessionId) throw new Error("Missing echo thread identity");
+      const dir = join(work, "usage-home", ".claude/projects/test");
+      mkdirSync(dir, { recursive: true });
+      const event = { type: "assistant", sessionId, timestamp: new Date().toISOString(),
+        message: { id: "build", model: "claude-opus-5-5", usage: { input_tokens: 2e6 } } };
+      writeFileSync(join(dir, "build.jsonl"), JSON.stringify(event) + "\n");
+    }
     await phoneChecks(architect.id);
     {
-      // Blinded assessment as a factory service (29 Nov 2026): an Assessor thread on an isolated copy.
+      // Blinded assessment as a factory service: an Assessor thread on an isolated copy.
       const packets = join(work, "packets");
       rmSync(packets, { recursive: true, force: true });
       mkdirSync(join(packets, "verdicts"), { recursive: true });
@@ -1443,7 +1677,7 @@ async function main() {
     const followThread = await until(() => threads().find((t) => t.id === followUp && t.environmentId));
     check("a follow-up ticket takes over the shipped ticket's workspace", followThread?.environmentId === buildThread?.environmentId && ticket("LIVE-1").status === "archived");
     {
-      // A stage's long command runs in a factory terminal that outlives its turn, and the stage is woken when it exits (28 Nov 2026).
+      // A stage's long command runs in a factory terminal that outlives its turn, and the stage is woken when it exits.
       const said = bb(["solo-factor", "background", "sh -c 'echo bg-ok; exit 3'", "--minutes", "1"], as(followUp));
       const woke = await until(() => (lastMessage(followUp).includes("Your background command finished") ? lastMessage(followUp) : null), 60_000);
       check("a background command runs in a factory terminal and wakes its stage with the exit code and output", /keeps going/.test(said) && Boolean(woke) && woke.includes("exit code 3") && woke.includes("bg-ok"), said.slice(0, 120));
@@ -1518,6 +1752,22 @@ async function main() {
     check("a branch for a planned ticket resolves to plan.md in its ticket folder", planned.code === 0 && planned.out === where(coupons), `${planned.code} ${planned.out}`);
     for (const key of [coupons, gifts]) { try { bb(["solo-factor", "cancel", key, "--project", project]); } catch { /* not queued */ } }
 
+    {
+      const key = "LIVE-91";
+      const details = "Preview promotion verified. Resume checks.";
+      bb(["solo-factor", "enqueue", key, "Incident hold check", "--lane", "Urgent", "--pipeline", "reviewed", "--brief", "factory-test-hold-running-turn", "--project", project]);
+      const heldThread = await until(() => ticket(key)?.threads.build);
+      const active = await until(() => threads().some((thread) => thread.id === heldThread && thread.status === "active") ? true : null);
+      if (!active) throw new Error("The incident fixture never opened a running turn.");
+      bb(["solo-factor", "hold", key, "--until-release", "--project", project]);
+      const saved = bb(["solo-factor", "message", key, details, "--project", project]);
+      const held = ticket(key);
+      check("an incident hold saves the stage's message without waking its thread", saved.includes("when it resumes") && held.status === "queued" && held.holdUntilRelease && held.pausedThread === heldThread && requestWith(heldThread, details) === null, `${held.status}, paused thread ${held.pausedThread}, ${saved}`);
+      bb(["solo-factor", "hold", key, "--release", "--project", project]);
+      const resumed = await until(() => requestWith(heldThread, details) !== null && ticket(key).threads.build === heldThread ? true : null);
+      check("releasing the hold resumes the same stage with its saved message", resumed === true);
+      bb(["solo-factor", "cancel", key, "--project", project]);
+    }
     const resumedAfterReset = await until(() => {
       const waiting = JSON.parse(bb(["solo-factor", "quota", "status", "--project", project, "--json"]));
       return !waiting.some((wait) => wait.threadId === cleaner) &&

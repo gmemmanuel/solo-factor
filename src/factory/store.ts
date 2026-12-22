@@ -60,6 +60,12 @@ const MIGRATIONS = [
      resetsAt INTEGER,
      queuedMessageId TEXT
    )`,
+  // A model that ran out of usage, and when it is expected back, so a plugin
+  // reload does not forget it and start new work on it again.
+  `CREATE TABLE IF NOT EXISTS model_limits (
+     key TEXT PRIMARY KEY,
+     until INTEGER NOT NULL
+   )`,
 ];
 
 export interface QuotaWait {
@@ -114,7 +120,7 @@ export class FactoryStore {
       .get(projectId) as { data: string } | undefined;
     if (row === undefined) return structuredClone(DEFAULT_CONFIG);
     const raw = JSON.parse(row.data) as Record<string, unknown>;
-    // The fixed six running stages retired on 5 Dec 2026: a config saved before
+    // The fixed six running stages are retired: a config saved before
     // memory admission existed moves to the backstop; a cap set since is kept.
     if (raw.minFreeMemoryPercent === undefined && raw.maxRunningStages === 6) raw.maxRunningStages = 16;
     return withNewDefaults(configSchema.parse(raw));
@@ -151,6 +157,11 @@ export class FactoryStore {
     return next;
   }
 
+  // Repair metadata without advancing the activity clock used by the stall watch.
+  restoreTitle(id: string, title: string): void {
+    this.db.prepare("UPDATE items SET data = json_set(data, '$.title', ?) WHERE id = ?").run(title, id);
+  }
+
   getItem(id: string): Item | null {
     const row = this.db.prepare(`SELECT data FROM items WHERE id = ?`).get(id) as
       | { data: string }
@@ -182,7 +193,7 @@ export class FactoryStore {
         (a, b) =>
           a.lane.localeCompare(b.lane) ||
           // "Later" tickets always sit at the bottom of their lane, so moving a
-          // ticket up never has to get past them (founder).
+          // ticket up never has to get past them.
           Number(a.parked) - Number(b.parked) ||
           a.position - b.position ||
           a.createdAt - b.createdAt,
@@ -216,6 +227,23 @@ export class FactoryStore {
     this.db.prepare("DELETE FROM quota_waits WHERE threadId = ?").run(threadId);
   }
 
+  getModelLimit(key: string): number | undefined {
+    const row = this.db.prepare("SELECT until FROM model_limits WHERE key = ?").get(key) as { until: number } | undefined;
+    return row?.until;
+  }
+
+  saveModelLimit(key: string, until: number): void {
+    this.db.prepare("INSERT INTO model_limits (key, until) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET until = excluded.until").run(key, until);
+  }
+
+  clearModelLimit(key: string): void {
+    this.db.prepare("DELETE FROM model_limits WHERE key = ?").run(key);
+  }
+
+  listModelLimitKeys(): string[] {
+    return (this.db.prepare("SELECT key FROM model_limits").all() as { key: string }[]).map((row) => row.key);
+  }
+
   // ----- thread bindings -----
 
   bindThread(row: ThreadBindingRow): void {
@@ -228,6 +256,32 @@ export class FactoryStore {
            agent_id = excluded.agent_id, project_id = excluded.project_id`,
       )
       .run(row.threadId, row.itemId, row.stage, row.agentId, row.projectId);
+  }
+
+  /** Every thread that ever ran a stage of this ticket, reworks included. */
+  bindingsForItem(itemId: string): ThreadBindingRow[] {
+    return this.db
+      .prepare(
+        `SELECT thread_id AS threadId, item_id AS itemId, stage, agent_id AS agentId,
+                project_id AS projectId
+         FROM thread_bindings WHERE item_id = ?`,
+      )
+      .all(itemId) as ThreadBindingRow[];
+  }
+
+  /** Every thread this project's tickets and standing agents ever ran in, with its ticket's key. */
+  projectBindings(projectId: string): { threadId: string; key: string | null; agentId: string | null }[] {
+    return this.db
+      .prepare(
+        `SELECT b.thread_id AS threadId, i.key AS key, b.agent_id AS agentId
+         FROM thread_bindings b LEFT JOIN items i ON i.id = b.item_id WHERE b.project_id = ?`,
+      )
+      .all(projectId) as { threadId: string; key: string | null; agentId: string | null }[];
+  }
+
+  /** The database file, so files kept beside it land in this plugin's own folder. */
+  get file(): string {
+    return this.db.name;
   }
 
   getBinding(threadId: string): ThreadBindingRow | null {

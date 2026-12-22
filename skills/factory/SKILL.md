@@ -35,7 +35,7 @@ Do that work to the project's own standard. Then report exactly once:
 | You are a reviewer and the author must change something you cannot land yourself | `factory_stage_done` with `outcome: "changes_requested"` |
 | You think the founder must decide | `factory_ask_founder`, then end your turn. It goes to the ticket's issue owner first, who may answer it |
 | A question, blocker or plan problem for the ticket's issue owner | `factory_ask_owner`, then end your turn |
-| You are waiting on another agent's work (a re-review, a builder's new head, the owner's answer) | `factory_wait` with what you wait for, then end your turn. A message wakes you; finish with `factory_stage_done`, or call `factory_wait` again if still waiting |
+| You are waiting on another agent's work (a re-review, a builder's new head, the owner's answer) | `factory_wait` with what you wait for, then end your turn. If you wait for another ticket to merge, name its key: the factory wakes you when it closes. A message wakes you too; finish with `factory_stage_done`, or call `factory_wait` again if still waiting |
 | You cannot proceed for another reason | `factory_stage_done` with `outcome: "blocked"` |
 
 Rules:
@@ -92,6 +92,14 @@ Rules:
   they see or it does now) and why, in plain words with a real example and
   real numbers where you have them. No file names, ticket numbers or internal
   labels. The factory refuses your report without it.
+- **An experiment's report goes to the Architect.** On a ticket of type
+  `experiment` (a head-to-head, a model test, a prototype round), the build
+  passes `report` with `factory_stage_done`: the absolute path of the
+  finished report. The factory refuses the build's report without it and
+  sends the path to the Architect at once. The report states results against
+  its bars; it does not address the founder or say what to do, and a
+  "keep things as they are" verdict is never its last word. The Architect
+  reads it and writes the founder one recommendation on what comes next.
 - **The issue owner stands between you and the founder.** A blocked report
   or a founder question reaches it first. It may answer you itself (budgets,
   technical choices, anything the plan or the project's rules settle) or take
@@ -103,7 +111,9 @@ Rules:
 - **Ask the founder only for founder decisions:** product behavior, scope,
   approval of a mockup, or a contradiction with a recorded decision. Give the situation, the options
   with what the user would see in each, and your recommendation. Decide
-  technical choices yourself.
+  technical choices yourself. Pass a mockup or any file the founder should open in
+  `files` (absolute paths); each becomes a link they can tap, on a phone too. Never
+  write the path in the text.
 - If you stop without reporting, the factory reminds you once, then tells the
   founder the ticket has stalled.
 
@@ -117,6 +127,14 @@ Rules:
 
 Use it for facts the other agent needs. A message is not a handoff: stages
 still end with `factory_stage_done`.
+
+**Every message wakes its receiver, which then re-reads its whole
+conversation:** for a standing agent that is often 200k tokens. One Architect that
+received about 600 messages a day used half of all the factory's usage. So message another agent only when it must act on or
+decide something. Do not send acknowledgements, thanks, confirmations it did
+not ask for, or progress notes: record results in the ticket's activity or your
+own memory file. Put everything for one agent in one message rather than
+several.
 
 ## The command line
 
@@ -139,6 +157,7 @@ bb solo-factor broadcast "…" [--agents]   # tell every running stage at once (
 bb solo-factor inbox
 bb solo-factor prompt observer "…"            # hand a standing agent a prompt; starts it if needed
 bb solo-factor role ship --provider codex --model <id> --reasoning low
+bb solo-factor pin APP-12 --stage build --provider acp-droid --model gemini-4-neon --reasoning high   # one ticket's stage on a named model; --when-exhausted wait|ask; --clear undoes it
 bb solo-factor config
 ```
 

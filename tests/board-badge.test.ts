@@ -1,18 +1,32 @@
 import { describe, expect, it } from "vitest";
 
-import { boardBadge } from "../lib/board-badge";
+import { boardBadge, boardBadgeCss } from "../lib/board-badge";
 
 const items = (...statuses: string[]) => statuses.map((status) => ({ status }));
 
 describe("Board badge", () => {
-  it("is the green dot while tickets move and nothing waits to be archived", () => {
-    expect(boardBadge(items("running", "running", "queued"))).toEqual({ label: "2 tickets moving" });
+  it("counts only tickets an agent is moving, as the Board's green dots do; one waiting on the founder is the Inbox's", () => {
+    expect(boardBadge(items("running", "running", "needs-founder", "with-owner", "queued"))).toEqual({ count: 2, label: "2 in flight" });
   });
-  it("counts finished tickets waiting to be archived, ending in moving so the count stays green", () => {
-    expect(boardBadge(items("done", "done", "done", "running", "archived"))).toEqual({ count: 3, label: "3 finished to archive, 1 ticket moving" });
+  it("names the finished count first so the stylesheet can draw it in purple beside the in-flight count", () => {
+    expect(boardBadge(items("done", "done", "done", "running", "archived"))).toEqual({ count: 1, label: "3 finished to archive, 1 in flight" });
   });
-  it("counts finished tickets when nothing moves, and is empty when there is neither", () => {
+  it("shows the finished count alone when nothing is in flight, and nothing when there is neither", () => {
     expect(boardBadge(items("done", "archived"))).toEqual({ count: 1, label: "1 finished to archive" });
-    expect(boardBadge(items("archived", "queued"))).toBeNull();
+    expect(boardBadge(items("archived", "queued", "cancelled"))).toBeNull();
+  });
+  it("draws the finished number for each count the label can carry", () => {
+    const css = boardBadgeCss();
+    expect(css).toContain('[aria-label^="Board, 3 finished to archive, "]::after { content: "3"; }');
+    expect(css).toContain("bottom: -0.25rem; left: -0.25rem");
+    expect(css).toContain('[aria-label^="Board, 12 finished to archive, "]::after { content: "12"; }');
+    expect(css).not.toContain('content: "9+"');
+    expect(css).toContain("#8957e5");
+  });
+  it("draws the full in-flight number where bb writes 9+", () => {
+    const css = boardBadgeCss();
+    expect(css).toContain('[aria-label$=" 11 in flight"] [data-nav-rail-badge="count"] > span::after');
+    expect(css).toContain('[aria-label="Board, 11 finished to archive"] [data-nav-rail-badge="count"] > span::after');
+    expect(css).not.toContain('" 9 in flight"');
   });
 });

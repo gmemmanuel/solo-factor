@@ -2,7 +2,7 @@
 // swimlanes under it, then who plays each role and the standing agents.
 // React and @get-bb/plugin-sdk/app are provided by bb at load time.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { CSSProperties, ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import type { CSSProperties, ClipboardEvent, SelectHTMLAttributes, DragEvent, FormEvent, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import {
   Markdown,
   ThreadChat,
@@ -19,14 +19,18 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import type { ComposerDraftSnapshot, PluginFileOpenerProps, PluginNavPanelProps, PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 import type { FactoryState, rpcContract } from "./server";
+import { clearCentre } from "./lib/meter-place";
 import type { Attachment, Config, InboxEntry, Item, Role } from "./src/factory/model";
+import { roleOnProvider } from "./src/factory/roles";
 import { prFromReport } from "./src/factory/pr";
-import { RUN_SETTINGS_FILE, RUN_TERMINAL_TITLE, parsePreRun, parseRunCommand, preRunPrefix } from "./src/factory/runScript";
+import { PerformanceView } from "./src/app/performance";
+import { linkLocalPaths, localPathOf } from "./src/app/localLinks";
+import { RUN_LINK_FILE, RUN_SETTINGS_FILE, RUN_TERMINAL_TITLE, parsePreRun, parseRunCommand, parseRunLink, preRunPrefix } from "./src/factory/runScript";
 import { BacklogBoard, DoneView, useTicketPanel, useTickets } from "./src/app/tickets";
 import { NewTicketPanel } from "./src/app/newTicket";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { boardBadge } from "@/lib/board-badge";
+import { boardBadge, boardBadgeCss } from "@/lib/board-badge";
 
 const CHANGED = "factory-changed";
 const PROJECT_KEY = "solo-factor.factory.project";
@@ -137,7 +141,7 @@ async function runInWorkspace(sdk: Sdk, navigate: Navigate, threadId: string): P
   }
   // One Run at a time across the whole project, not just this workspace: the
   // phone opens whichever app the dev server serves, and two servers fight
-  // over it (founder).
+  // over it.
   const projectThreads = await sdk.threads.list({ projectId: thread.projectId, includeHidden: true });
   const scanned = [...new Set([threadId, ...projectThreads.map((other) => other.id), ...runs.map((session) => session.threadId)])];
   const stale = await runningRuns(sdk, scanned);
@@ -146,6 +150,17 @@ async function runInWorkspace(sdk: Sdk, navigate: Navigate, threadId: string): P
   const terminal = await sdk.terminals.create({ scope: { kind: "thread", threadId }, cols: 120, rows: 32, title: RUN_TERMINAL_TITLE, start: { mode: "shell" } });
   await sdk.terminals.input({ terminalId: terminal.id, dataBase64: toBase64(`${prefix}${command}\n`) });
   await recheckRuns([threadId]);
+  const shown = await navigate.experimental_openTerminal({ terminalId: terminal.id }).catch(() => false);
+  if (!shown) navigate.toThread(threadId);
+}
+
+/**
+ * Open a shell in a ticket's own workspace, on its branch: bb's own new
+ * terminal on the Factory page does not know which ticket is in view, so it
+ * opened in the main checkout.
+ */
+async function terminalInWorkspace(sdk: Sdk, navigate: Navigate, threadId: string): Promise<void> {
+  const terminal = await sdk.terminals.create({ scope: { kind: "thread", threadId }, cols: 120, rows: 32, title: "Terminal", start: { mode: "shell" } });
   const shown = await navigate.experimental_openTerminal({ terminalId: terminal.id }).catch(() => false);
   if (!shown) navigate.toThread(threadId);
 }
@@ -251,10 +266,46 @@ function diskLevel(freeGb: number | null): Level {
   return freeGb < 5 ? "critical" : freeGb < 10 ? "low" : "ok";
 }
 
+function useMeterCentre(ref: { current: HTMLDivElement | null }): number | null {
+  const [centre, setCentre] = useState<number | null>(null);
+  useEffect(() => {
+    const measure = () => {
+      const meter = ref.current;
+      if (meter === null) return;
+      const width = meter.getBoundingClientRect().width;
+      if (width === 0) return;
+      const covers = (left: number, right: number) => {
+        for (let x = left; x <= right; x += 8) {
+          for (const element of document.elementsFromPoint(x, 25)) {
+            if (meter.contains(element)) continue;
+            // Anything small is content (a tab, a button, a title); the bar
+            // and the panes behind it are wide.
+            const box = element.getBoundingClientRect();
+            if (box.width < window.innerWidth * 0.3 && box.height < 48) return true;
+          }
+        }
+        return false;
+      };
+      const next = clearCentre(width, window.innerWidth, covers);
+      setCentre((previous) => (previous === next ? previous : next));
+    };
+    measure();
+    const timer = setInterval(measure, 1_000);
+    window.addEventListener("resize", measure);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("resize", measure);
+    };
+  }, [ref]);
+  return centre;
+}
+
 /** Memory and disk centred in the header bar of every bb window (the bar is 50px tall). Also feeds the memory line on running cards. */
 function MachineMeter() {
   const rpc = useRpc<typeof rpcContract>();
   const state = useMachine();
+  const ref = useRef<HTMLDivElement>(null);
+  const centre = useMeterCentre(ref);
   useEffect(() => {
     let stopped = false;
     const poll = () => {
@@ -290,6 +341,8 @@ function MachineMeter() {
     .join("\n");
   return (
     <div
+      ref={ref}
+      style={centre === null ? undefined : { left: `${centre}px` }}
       className="pointer-events-auto fixed left-1/2 top-[25px] z-50 hidden -translate-x-1/2 -translate-y-1/2 items-center gap-2 rounded-full border bg-background/90 px-2.5 py-0.5 text-[11px] tabular-nums shadow-sm backdrop-blur md:flex"
       title={title}
       data-testid="machine-meter"
@@ -328,6 +381,46 @@ function useRunsBeside(threadId: string): readonly RunSession[] {
     () => all.filter((session) => session.threadId === threadId || (environmentId !== null && session.environmentId === environmentId)),
     [all, environmentId, threadId],
   );
+}
+
+/**
+ * The phone link a running Run left in its workspace (RUN_LINK_FILE), or
+ * null. Checked every few seconds while the Run is up: the founder may start
+ * it from their phone, away from the computer, and the QR code in the terminal is no
+ * use there.
+ */
+function useRunLink(threadId: string, running: boolean): string | null {
+  const sdk = useSdk();
+  const [link, setLink] = useState<string | null>(null);
+  useEffect(() => {
+    setLink(null);
+    if (!running || threadId === "") return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = async () => {
+      try {
+        const thread = await sdk.threads.get({ threadId });
+        const environment = thread.environmentId === null ? null : await sdk.environments.get({ environmentId: thread.environmentId });
+        if (environment?.path) {
+          const file = await sdk.files
+            .read({ hostId: environment.hostId, rootPath: environment.path, path: `${environment.path}/${RUN_LINK_FILE}` })
+            .catch(() => null);
+          const found = file === null ? null : parseRunLink(file.contentEncoding === "utf8" ? file.content : fromBase64(file.content));
+          if (!stopped) setLink(found);
+          if (found !== null) return;
+        }
+      } catch {
+        // Try again shortly.
+      }
+      if (!stopped) timer = setTimeout(() => void check(), 3000);
+    };
+    void check();
+    return () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [sdk, threadId, running]);
+  return link;
 }
 
 /**
@@ -531,15 +624,38 @@ function replyLabel(question: string): string {
   return `${cut.slice(0, Math.max(cut.lastIndexOf(" "), 120))}…`;
 }
 
+/** Inbox Markdown whose links to files on this machine open in bb's preview, as they do in a thread. */
+function InboxMarkdown({ content, hostId }: { content: string; hostId: string | null }) {
+  const navigate = useBbNavigate();
+  return (
+    <div
+      onClickCapture={(event) => {
+        const anchor = (event.target as HTMLElement).closest("a");
+        const path = localPathOf(anchor?.getAttribute("href") ?? null);
+        if (path === null || hostId === null) return;
+        event.preventDefault();
+        event.stopPropagation();
+        navigate.experimental_openFilePreview({ target: { kind: "host", hostId, path }, location: null });
+      }}
+    >
+      <Markdown content={linkLocalPaths(content)} className="text-sm" />
+    </div>
+  );
+}
+
 function InboxBanner() {
   const composer = useComposer();
   const rpc = useRpc<typeof rpcContract>();
   const threadId = composer.scope.kind === "thread" ? composer.scope.threadId : null;
   const [entries, setEntries] = useState<InboxEntry[]>([]);
+  const [hostId, setHostId] = useState<string | null>(null);
   const refetch = useCallback(() => {
     if (threadId === null) return;
     rpc.call("state", { projectId: null }).then(
-      (state) => setEntries(state.inbox.filter((entry) => entry.threadId === threadId && entry.kind !== "interaction")),
+      (state) => {
+        setEntries(state.inbox.filter((entry) => entry.threadId === threadId && entry.kind !== "interaction"));
+        setHostId(state.hostId);
+      },
       () => undefined,
     );
   }, [rpc, threadId]);
@@ -557,6 +673,17 @@ function InboxBanner() {
       return next;
     });
   if (entries.length === 0) return null;
+  const fyis = entries.filter((entry) => entry.kind === "fyi").length;
+  const questions = entries.length - fyis;
+  const heading = [
+    questions === 0 ? "" : questions === 1 ? "1 question waiting for you" : `${questions} questions waiting for you`,
+    fyis === 0 ? "" : fyis === 1 ? "1 FYI" : `${fyis} FYIs`,
+  ].filter(Boolean).join(" · ");
+  // An FYI read here is done with here, as it is in the inbox.
+  const gotIt = (entry: InboxEntry) => {
+    setEntries((current) => current.filter((other) => other.id !== entry.id));
+    void rpc.call("dismiss", { entryId: entry.id }).then(refetch, refetch);
+  };
   // A picked option goes in after the pill, as in the inbox: they can add to it, then send.
   const reply = (entry: InboxEntry, choice?: string) => {
     void rpc.call("answerRoute", { entryId: entry.id }).then(
@@ -571,8 +698,8 @@ function InboxBanner() {
   return (
     <div className="overflow-hidden rounded-lg border border-border bg-card" data-testid="inbox-banner">
       <div className="flex items-center gap-2 border-b border-border bg-muted/40 px-3 py-1.5 text-xs font-medium text-muted-foreground">
-        <span className="size-1.5 rounded-full bg-amber-500" aria-hidden="true" />
-        {entries.length === 1 ? "1 question waiting for you" : `${entries.length} questions waiting for you`}
+        <span className={cn("size-1.5 rounded-full", questions === 0 ? "bg-muted-foreground/50" : "bg-amber-500")} aria-hidden="true" />
+        {heading}
       </div>
       <ul className="max-h-[40vh] divide-y divide-border overflow-y-auto">
         {entries.map((entry) => {
@@ -594,6 +721,11 @@ function InboxBanner() {
                   <span className="shrink-0 rounded border border-border px-1.5 py-px text-[11px] text-muted-foreground">{KIND_LABEL[entry.kind]}</span>
                   <span className={cn("min-w-0 flex-1 text-sm font-medium", !expanded && "truncate")}>{entry.question}</span>
                 </button>
+                {entry.kind === "fyi" ? (
+                  <Button type="button" size="sm" variant="outline" className="h-7 shrink-0 px-2.5 text-xs" data-testid="inbox-banner-got-it" onClick={() => gotIt(entry)}>
+                    Got it
+                  </Button>
+                ) : null}
                 {/* Reply here: their message carries this question's pill and answers it alone. */}
                 <Button type="button" size="sm" variant="outline" className="h-7 shrink-0 px-2.5 text-xs" data-testid="inbox-banner-reply" onClick={() => reply(entry)}>
                   Reply
@@ -601,7 +733,7 @@ function InboxBanner() {
               </div>
               {expanded ? (
                 <div className="ml-1.5 mt-2 space-y-2 border-l-2 border-border pl-3 text-sm">
-                  {entry.context === "" ? null : <Markdown content={entry.context} className="text-sm" />}
+                  {entry.context === "" ? null : <InboxMarkdown content={entry.context} hostId={hostId} />}
                   {entry.options.length === 0 ? null : (
                     <div className="space-y-1.5">
                       {entry.options.map((option, index) => (
@@ -620,7 +752,7 @@ function InboxBanner() {
                       ))}
                     </div>
                   )}
-                  {entry.recommendation === "" ? null : <Markdown content={`**Recommendation:** ${entry.recommendation}`} className="text-sm" />}
+                  {entry.recommendation === "" ? null : <InboxMarkdown content={`**Recommendation:** ${entry.recommendation}`} hostId={hostId} />}
                 </div>
               ) : null}
             </li>
@@ -696,17 +828,19 @@ const KIND_LABEL: Record<InboxEntry["kind"], string> = {
 };
 
 /**
- * The founder does two kinds of thing, so the inbox has two columns:
- * decisions, and founder QA (trying work before or after it is released, and
- * anything else only they can do by hand). Work that stalled can still ask them
- * what to do next, which is a decision.
+ * Four sections, one column at any width, in this order:
+ * decisions; to dos (anything only they can do by hand); founder QA (trying work
+ * before or after it is released); and FYI. To dos
+ * shared the QA column until the founder asked to split them again (10 Dec
+ * 2026). Work that stalled can still ask them what to do next, a decision.
  */
 const COLUMNS: { id: string; title: string; empty: string; kinds: InboxEntry["kind"][] }[] = [
   { id: "decisions", title: "Decisions", empty: "Nothing to decide.", kinds: ["question", "interaction", "stalled", "failed", "blocked"] },
-  { id: "qa", title: "Founder QA", empty: "Nothing to try.", kinds: ["check", "test", "todo"] },
+  { id: "todo", title: "To do", empty: "Nothing to do.", kinds: ["todo"] },
+  { id: "qa", title: "Founder QA", empty: "Nothing to try.", kinds: ["check", "test"] },
 ];
 
-/** Things worth knowing with nothing to decide, from the Architect and the Mechanic; below the two columns, and not counted as waiting. */
+/** Things worth knowing with nothing to decide, from the Architect and the Mechanic; not counted as waiting. */
 const FYI_COLUMN = { id: "fyi", title: "FYI", empty: "Nothing new.", kinds: ["fyi"] as InboxEntry["kind"][] };
 const SECTIONS = [...COLUMNS, FYI_COLUMN];
 const waiting = (inbox: InboxEntry[]) => inbox.filter((entry) => entry.kind !== "fyi").length;
@@ -729,28 +863,6 @@ function ago(time: number): string {
   if (minutes < 60) return `${minutes}m ago`;
   if (minutes < 60 * 24) return `${Math.round(minutes / 60)}h ago`;
   return `${Math.round(minutes / (60 * 24))}d ago`;
-}
-
-function ticketLink(config: Config, key: string): string | null {
-  return config.ticketUrl === "" ? null : config.ticketUrl.replace("{key}", encodeURIComponent(key));
-}
-
-/** A small arrow that opens the ticket where it is tracked. */
-function TicketLink({ url, ticket }: { url: string | null; ticket: string }) {
-  const navigate = useBbNavigate();
-  if (url === null) return null;
-  return (
-    <button
-      type="button"
-      aria-label={`Open ${ticket} in the tracker`}
-      title={`Open ${ticket} in the tracker`}
-      data-testid="ticket-link"
-      className="shrink-0 rounded px-1 text-sm leading-none text-muted-foreground hover:bg-secondary hover:text-foreground"
-      onClick={() => navigate.openUrl(url)}
-    >
-      ↗
-    </button>
-  );
 }
 
 /** How many steps an entry lists. */
@@ -807,7 +919,7 @@ function InboxTile({ entry, ticket, title, active, onOpen }: { entry: InboxEntry
 /** Everything about one entry: the full text, the reply box and every action. Fills the inbox panel below its header. */
 /**
  * The before/after renders a check carries, above its steps: they look at them
- * before they test, and sometimes instead (founder). A click opens
+ * before they test, and sometimes instead. A click opens
  * one full size.
  */
 function CheckScreenshots({ entry, rpc }: { entry: InboxEntry; rpc: Rpc }) {
@@ -844,7 +956,7 @@ function CheckScreenshots({ entry, rpc }: { entry: InboxEntry; rpc: Rpc }) {
   }, [entry.id, entry.kind, entry.projectId, rpc, sdk]);
   if (shots.length === 0) return null;
   // A small preview here; a click opens the full image in bb's file preview
-  // beside the inbox, where they can zoom (founder).
+  // beside the inbox, where they can zoom.
   const open = (shot: Shot) => {
     const shown =
       shot.hostId !== null && shot.hostPath !== null
@@ -873,7 +985,106 @@ function CheckScreenshots({ entry, rpc }: { entry: InboxEntry; rpc: Rpc }) {
   );
 }
 
-function InboxCard({ entry, rpc, run }: { entry: InboxEntry; rpc: Rpc; run: (work: Promise<unknown>) => void }) {
+/**
+ * What they attached to a reply, before they send it: each image as a numbered
+ * thumbnail, so "screenshot 4" in their note points at one, and a click opens it
+ * full size in the zoomable viewer beside the inbox.
+ */
+function ReplyAttachments({
+  projectId,
+  attachments,
+  uploading,
+  rpc,
+  onRemove,
+}: {
+  projectId: string;
+  attachments: Attachment[];
+  uploading: number;
+  rpc: Rpc;
+  onRemove: (file: Attachment) => void;
+}) {
+  const sdk = useSdk();
+  const navigate = useBbNavigate();
+  const [urls, setUrls] = useState<Record<string, string>>({});
+  const isImage = (file: Attachment) => file.type === "localImage" || (file.mimeType ?? "").startsWith("image/");
+  const imageKey = attachments.filter(isImage).map((file) => file.path).join("\n");
+  useEffect(() => {
+    let cancelled = false;
+    const made: string[] = [];
+    const paths = imageKey === "" ? [] : imageKey.split("\n");
+    Promise.all(
+      paths.map((path) =>
+        sdk.projects.attachments.read({ projectId, path }).then(
+          (file) => {
+            const url = URL.createObjectURL(new Blob([new Uint8Array(file.bytes)], { type: file.mimeType }));
+            made.push(url);
+            return [path, url] as const;
+          },
+          () => null,
+        ),
+      ),
+    ).then((loaded) => {
+      if (cancelled) return;
+      setUrls(Object.fromEntries(loaded.filter((pair): pair is readonly [string, string] => pair !== null)));
+    });
+    return () => {
+      cancelled = true;
+      for (const url of made) URL.revokeObjectURL(url);
+    };
+  }, [imageKey, projectId, sdk]);
+  if (attachments.length === 0 && uploading === 0) return null;
+  const open = (file: Attachment) => {
+    const fallback = () => {
+      const url = urls[file.path];
+      if (url !== undefined) window.open(url, "_blank", "noopener");
+    };
+    rpc.call("attachmentLocation", { projectId, path: file.path }).then(
+      ({ hostId, hostPath }) => {
+        const shown =
+          hostId !== null && hostPath !== null
+            ? navigate.experimental_openFilePreview({ target: { kind: "host", hostId, path: hostPath }, location: null, opener: IMAGE_VIEWER_ID })
+            : false;
+        if (!shown) fallback();
+      },
+      fallback,
+    );
+  };
+  return (
+    <ul className="flex basis-full flex-wrap gap-1.5 text-xs" data-testid="inbox-attachments">
+      {attachments.map((file, index) => {
+        const url = isImage(file) ? urls[file.path] : undefined;
+        return (
+          <li key={file.path} className="flex items-center gap-1 rounded bg-secondary p-1 pr-2 text-secondary-foreground" data-testid="inbox-attachment">
+            {isImage(file) ? (
+              <button
+                type="button"
+                onClick={() => open(file)}
+                aria-label={`Open image ${index + 1} beside the inbox`}
+                className="flex items-center gap-1.5 rounded-sm hover:opacity-80"
+                data-testid="inbox-attachment-open"
+              >
+                {url === undefined ? (
+                  <span className="block h-10 w-14 rounded-sm bg-background" />
+                ) : (
+                  <img src={url} alt="" className="block h-10 w-14 rounded-sm bg-background object-cover object-top" />
+                )}
+                <span className="tabular-nums">{index + 1}</span>
+              </button>
+            ) : (
+              <span className="max-w-48 truncate px-1">{file.name}</span>
+            )}
+            <button type="button" aria-label={`Remove ${isImage(file) ? `image ${index + 1}` : file.name}`} className="text-muted-foreground hover:text-foreground" onClick={() => onRemove(file)}>
+              ×
+            </button>
+          </li>
+        );
+      })}
+      {uploading === 0 ? null : <li className="px-2 py-1 text-muted-foreground">Uploading…</li>}
+    </ul>
+  );
+}
+
+function InboxCard({ entry, rpc, run, hostId }: { entry: InboxEntry; rpc: Rpc; run: (work: Promise<unknown>) => void; hostId: string | null }) {
   const [confirmShip, setConfirmShip] = useState(false);
   const [untested, setUntested] = useState<string | null>(null);
   // The question replaces the ship button and scrolls into view: below the
@@ -885,6 +1096,8 @@ function InboxCard({ entry, rpc, run }: { entry: InboxEntry; rpc: Rpc; run: (wor
   const navigate = useBbNavigate();
   const sdk = useSdk();
   const running = useRunsBeside(entry.threadId);
+  const runLink = useRunLink(entry.threadId, running.length > 0);
+  const [copied, setCopied] = useState(false);
   const [draft, setDraft] = useReplyDraft(entry.id);
   const [uploading, setUploading] = useState(0);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -963,7 +1176,7 @@ function InboxCard({ entry, rpc, run }: { entry: InboxEntry; rpc: Rpc; run: (wor
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4" data-testid="inbox-entry">
       {entry.kind === "check" ? null : <p className="text-sm font-semibold leading-snug">{entry.question}</p>}
       <CheckScreenshots entry={entry} rpc={rpc} />
-      {entry.context === "" ? null : <Markdown content={entry.context} className="text-sm" />}
+      {entry.context === "" ? null : <InboxMarkdown content={entry.context} hostId={hostId} />}
       {entry.options.length === 0 ? null : (
         <div className="flex flex-col items-stretch gap-1.5 sm:items-start">
           {entry.options.map((option, index) => (
@@ -982,7 +1195,7 @@ function InboxCard({ entry, rpc, run }: { entry: InboxEntry; rpc: Rpc; run: (wor
       )}
       {entry.recommendation === "" ? null : (
         <div className="rounded-md bg-secondary/50 px-3 py-2">
-          <Markdown content={`**Recommendation:** ${entry.recommendation}`} className="text-sm" />
+          <InboxMarkdown content={`**Recommendation:** ${entry.recommendation}`} hostId={hostId} />
         </div>
       )}
       <form onSubmit={send} onDrop={onDrop} onDragOver={(event) => event.preventDefault()} className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
@@ -1001,22 +1214,13 @@ function InboxCard({ entry, rpc, run }: { entry: InboxEntry; rpc: Rpc; run: (wor
               className="min-h-10 w-full basis-full resize-none rounded-md border border-input bg-transparent px-3 py-2 text-base shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 sm:min-h-9 sm:text-sm"
             />
             {draft.attachments.length === 0 && uploading === 0 ? null : (
-              <ul className="flex basis-full flex-wrap gap-1.5 text-xs" data-testid="inbox-attachments">
-                {draft.attachments.map((file) => (
-                  <li key={file.path} className="flex items-center gap-1 rounded bg-secondary px-2 py-1 text-secondary-foreground">
-                    <span className="max-w-48 truncate">{file.name}</span>
-                    <button
-                      type="button"
-                      aria-label={`Remove ${file.name}`}
-                      className="text-muted-foreground hover:text-foreground"
-                      onClick={() => setDraft((current) => ({ ...current, attachments: current.attachments.filter((kept) => kept.path !== file.path) }))}
-                    >
-                      ×
-                    </button>
-                  </li>
-                ))}
-                {uploading === 0 ? null : <li className="px-2 py-1 text-muted-foreground">Uploading…</li>}
-              </ul>
+              <ReplyAttachments
+                projectId={entry.projectId}
+                attachments={draft.attachments}
+                uploading={uploading}
+                rpc={rpc}
+                onRemove={(file) => setDraft((current) => ({ ...current, attachments: current.attachments.filter((kept) => kept.path !== file.path) }))}
+              />
             )}
             <input
               ref={picker}
@@ -1073,7 +1277,7 @@ function InboxCard({ entry, rpc, run }: { entry: InboxEntry; rpc: Rpc; run: (wor
           </Button>
         ) : null}
         {entry.kind === "check" && untested !== null ? (
-          // They seem not to have tried it: one plain question, and their explicit choice .
+          // They seem not to have tried it: one plain question, and their explicit choice.
           <div ref={untestedRef} className="flex w-full flex-wrap items-center justify-end gap-2 rounded-md border border-border p-2 text-sm" data-testid="inbox-untested">
             <p className="w-full">{untested} Approve without trying it?</p>
             <Button type="button" size="sm" variant="outline" className="h-10 sm:h-8" onClick={() => { setUntested(null); setConfirmShip(false); }}>
@@ -1094,6 +1298,30 @@ function InboxCard({ entry, rpc, run }: { entry: InboxEntry; rpc: Rpc; run: (wor
       {/* Leaving the inbox (the thread, the app) is pinned to the panel's bottom right. */}
       {!canRun && entry.threadId === "" ? null : (
         <div className="flex shrink-0 justify-end gap-2 border-t border-border px-5 py-3" data-testid="inbox-panel-footer">
+          {canRun && runLink !== null ? (
+            <>
+              <Button asChild size="sm" variant="outline" className="h-10 sm:h-8">
+                <a href={runLink} data-testid="inbox-run-open">
+                  Open app
+                </a>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-10 sm:h-8"
+                data-testid="inbox-run-copy"
+                onClick={() =>
+                  void navigator.clipboard.writeText(runLink).then(() => {
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 2000);
+                  }, () => undefined)
+                }
+              >
+                {copied ? "Copied" : "Copy link"}
+              </Button>
+            </>
+          ) : null}
           {canRun ? (
             <Button
               type="button"
@@ -1104,6 +1332,11 @@ function InboxCard({ entry, rpc, run }: { entry: InboxEntry; rpc: Rpc; run: (wor
               onClick={() => run(running.length > 0 ? stopRuns(sdk, running) : runInWorkspace(sdk, navigate, entry.threadId))}
             >
               {running.length > 0 ? "Stop" : "Run"}
+            </Button>
+          ) : null}
+          {canRun ? (
+            <Button type="button" size="sm" variant="outline" className="h-10 sm:h-8" data-testid="inbox-terminal" onClick={() => run(terminalInWorkspace(sdk, navigate, entry.threadId))}>
+              Terminal
             </Button>
           ) : null}
           {entry.threadId === "" ? null : (
@@ -1170,6 +1403,7 @@ function CheckoutMemory({ itemId }: { itemId: string }) {
 
 function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false, draggable = false, onShowNote, onOpenTicket }: { item: Item; config: Config; rpc: Rpc; run: (work: Promise<unknown>) => void; canMoveUp?: boolean; canMoveDown?: boolean; draggable?: boolean; onShowNote?: (item: Item) => void; onOpenTicket?: (key: string) => void }) {
   const navigate = useBbNavigate();
+  const sdk = useSdk();
   const [dropTarget, setDropTarget] = useState(false);
   const stages = config.pipelines[item.pipeline] ?? [];
   const stageId = stages[item.stageIndex];
@@ -1177,7 +1411,7 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
   const waiting = item.status === "queued";
   const forFounder = item.status === "needs-founder";
   // A ticket held before ship for the founder's check is in its own stage.
-  // "Merged" only when the finishing report named a pull request .
+  // "Merged" only when the finishing report named a pull request.
   const shown = item.status === "done" ? ((item.pr ?? prFromReport(item.lastSummary)) !== null ? "Merged" : "Finished, not merged") : forFounder && item.founderCheck !== null && !item.founderCheck.approved ? "Founder QA" : stageLabel;
   const note = item.status === "running" || waiting || item.status === "done" || forFounder ? "" : STATUS_LABEL[item.status];
   // What it waits for gets its own line: in the header it was cut off ("Waiting on…").
@@ -1195,7 +1429,7 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
       data-testid="ticket"
       data-key={item.key}
       draggable={draggable}
-      // Tapping anywhere on the card opens the ticket panel; its own buttons and links keep their jobs (founder).
+      // Tapping anywhere on the card opens the ticket panel; its own buttons and links keep their jobs.
       onClick={(event) => {
         if (onOpenTicket === undefined) return;
         if ((event.target as HTMLElement).closest("button, a, input, select, textarea, [role=button]") !== null) return;
@@ -1221,7 +1455,7 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
     >
       <div className="flex items-center gap-2">
         {/* Green while the ticket is moving: pulsing while its agent works, steady
-            while that agent waits on a background job such as CI (founder, 25 Nov 2026). */}
+            while that agent waits on a background job such as CI. */}
         {item.status === "running" ? (
           <span className="relative flex size-2 shrink-0" aria-label={item.working ? "Working now" : "Moving: waiting on a background job"} data-testid={item.working ? "working" : "moving"}>
             {item.working ? <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-500 opacity-75" /> : null}
@@ -1248,7 +1482,6 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
             {item.builder === "ui" ? "UI · " : ""}Tier {item.tier}
           </span>
         )}
-        <TicketLink url={ticketLink(config, item.key)} ticket={item.key} />
       </div>
       <p className="text-muted-foreground">{item.title}</p>
       {note === "" || STATUS_REASON[item.status] === undefined ? null : (
@@ -1288,7 +1521,7 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
           </div>
         ) : null
       ) : threadId === undefined ? (
-        // A ticket merged in another ticket's thread has none of its own .
+        // A ticket merged in another ticket's thread has none of its own.
         item.status === "done" ? (
           <div className="flex items-center gap-2">
             <Button variant="ghost" size="sm" className="ml-auto h-7 px-2 text-muted-foreground" data-testid="archive-done" onClick={() => run(rpc.call("archiveDone", { itemId: item.id }))}>
@@ -1301,6 +1534,11 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
           <Button variant="outline" size="sm" className="h-7 px-2" onClick={() => openThreadOrAgent(navigate, threadId)}>
             Open thread
           </Button>
+          {item.status === "done" ? null : (
+            <Button variant="outline" size="sm" className="h-7 px-2" data-testid="ticket-terminal" onClick={() => run(terminalInWorkspace(sdk, navigate, threadId))}>
+              Terminal
+            </Button>
+          )}
           {forFounder ? <span className="text-xs font-medium text-destructive">Waiting for you</span> : null}
           {item.status === "done" && item.changeNote !== null && onShowNote !== undefined ? (
             <Button variant="outline" size="sm" className="h-7 px-2" data-testid="change-note" onClick={() => onShowNote(item)}>
@@ -1325,18 +1563,152 @@ function Ticket({ item, config, rpc, run, canMoveUp = false, canMoveDown = false
 }
 
 /** What a merged ticket changed, written by its last review, in a panel at the right. */
+interface TicketStatsResult {
+  filed: string | null;
+  filedAt: number | null;
+  planReviewStartedAt: number | null;
+  finishedAt: number | null;
+  merged: boolean;
+  activeMs: number;
+  tokens: { fresh: number; cacheRead: number; cacheWrite: number; output: number; total: number };
+  costUsd: number | null;
+  unpricedThreads: number;
+  usageState: "complete" | "partial" | "unavailable" | "reading";
+  stages: { stage: string; threads: number; activeMs: number; tokens: number; costUsd: number | null }[];
+  time: Record<string, number>;
+}
+
+/** Where a ticket's time went, in the order of the card. */
+const TIME_LABELS: [string, string][] = [
+  ["working", "Agents working"],
+  ["tests", "Tests and QA running"],
+  ["devqa", "Waiting for a shared turn and deploying"],
+  ["ci", "Waiting for CI"],
+  ["founder", "Waiting for you"],
+  ["agent", "Waiting on another agent"],
+  ["stalled", "Stopped until the Factory nudged it"],
+  ["between", "Between stages, waiting to start"],
+];
+
+function spell(ms: number): string {
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 1) return "under a minute";
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return minutes % 60 === 0 ? `${hours} h` : `${hours} h ${minutes % 60} min`;
+  const days = Math.floor(hours / 24);
+  return hours % 24 === 0 ? `${days} days` : `${days} days ${hours % 24} h`;
+}
+
+function millions(tokens: number): string {
+  if (tokens >= 1e6) return `${(tokens / 1e6).toFixed(tokens >= 1e7 ? 0 : 1)}M`;
+  if (tokens >= 1e3) return `${Math.round(tokens / 1e3)}k`;
+  return String(tokens);
+}
+
+function dollars(usd: number): string {
+  return usd >= 100 ? `$${Math.round(usd)}` : `$${usd.toFixed(2)}`;
+}
+
+/** What the ticket took, for the change note: elapsed time, agent time, tokens, API-price cost. */
+function TicketTook({ stats }: { stats: TicketStatsResult }) {
+  const day = (time: number) => new Date(time).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+  const endWord = stats.merged ? "Merged" : "Finished";
+  const lines: string[] = [];
+  // Only an exact filing time gives a duration; a bare date read as midnight overstated it by the hours before filing.
+  if (stats.finishedAt !== null && stats.filedAt !== null)
+    lines.push(`${endWord} ${spell(stats.finishedAt - stats.filedAt)} after it was filed (${day(stats.filedAt)}).`);
+  else if (stats.finishedAt !== null && stats.filed !== null) lines.push(`Filed ${stats.filed}; ${endWord.toLowerCase()} ${day(stats.finishedAt)}.`);
+  if (stats.finishedAt !== null && stats.planReviewStartedAt !== null)
+    lines.push(`${spell(stats.finishedAt - stats.planReviewStartedAt)} from plan review starting (${day(stats.planReviewStartedAt)}) to ${endWord.toLowerCase()} (${day(stats.finishedAt)}).`);
+  lines.push(`Agents worked ${spell(stats.activeMs)}.`);
+  const fresh = stats.tokens.fresh + stats.tokens.cacheWrite;
+  if (stats.usageState === "reading") lines.push("Reading the agents’ logs…");
+  else if (stats.usageState === "unavailable") lines.push("Token counts are unavailable for this ticket.");
+  else {
+    if (stats.usageState === "partial") lines.push("Some logs are missing. Token and cost totals may be low.");
+    lines.push(`${millions(stats.tokens.total)} tokens: ${millions(stats.tokens.cacheRead)} reread from cache, ${millions(fresh)} new input, ${millions(stats.tokens.output)} written.`);
+    if (stats.costUsd !== null) lines.push(`Estimated cost at API list prices is ${dollars(stats.costUsd)}. Your subscription bill can differ.`);
+    if (stats.unpricedThreads > 0) lines.push("Models without a known price count toward tokens only.");
+  }
+  const named = (stage: string) => (stage === "other" ? "Issue owner and others" : stage.charAt(0).toUpperCase() + stage.slice(1).replace(/-/g, " "));
+  return (
+    <section className="space-y-1" data-testid="change-note-took">
+      <h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">What it took</h3>
+      {lines.map((line) => (
+        <p key={line} className="text-sm">
+          {line}
+        </p>
+      ))}
+      {stats.stages.length > 1 ? (
+        <table className="mt-1 w-full text-xs text-muted-foreground">
+          <tbody>
+            {stats.stages.map((stage) => (
+              <tr key={stage.stage}>
+                <td className="py-0.5 pr-2">{named(stage.stage)}</td>
+                <td className="py-0.5 pr-2 text-right tabular-nums">{spell(stage.activeMs)}</td>
+                <td className="py-0.5 pr-2 text-right tabular-nums">{stage.tokens || stats.usageState === "complete" ? millions(stage.tokens) : ""}</td>
+                <td className="py-0.5 text-right tabular-nums">{stage.costUsd === null ? "" : dollars(stage.costUsd)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : null}
+      <TimeWent stats={stats} />
+    </section>
+  );
+}
+
+/** The elapsed time from plan review to finish, split by what it was spent on. */
+function TimeWent({ stats }: { stats: TicketStatsResult }) {
+  const total = Object.values(stats.time ?? {}).reduce((sum, ms) => sum + ms, 0);
+  const rows = TIME_LABELS.map(([kind, label]) => ({ kind, label, ms: stats.time?.[kind] ?? 0 }))
+    .filter((row) => row.ms >= 60_000)
+    .sort((a, b) => b.ms - a.ms);
+  if (total < 60_000 || rows.length === 0) return null;
+  const from = stats.planReviewStartedAt === null ? "the first stage starting" : "plan review starting";
+  return (
+    <div className="pt-2" data-testid="change-note-time">
+      <p className="text-sm">
+        Where the {spell(total)} from {from} to {stats.finishedAt === null ? "now" : stats.merged ? "merged" : "finished"} went:
+      </p>
+      <table className="mt-1 w-full text-xs text-muted-foreground">
+        <tbody>
+          {rows.map((row) => (
+            <tr key={row.kind}>
+              <td className="py-0.5 pr-2">{row.label}</td>
+              <td className="py-0.5 pr-2 text-right tabular-nums">{spell(row.ms)}</td>
+              <td className="py-0.5 text-right tabular-nums">{Math.round((row.ms / total) * 100)}%</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 function ChangeNotePanel({ item, onClose, anchor }: { item: Item; onClose: () => void; anchor: HTMLElement | null }) {
   const note = item.changeNote!;
   // The ticket's cost, from the project's ticket cost command (for example what it cost to build and test).
   const rpc = useRpc<typeof rpcContract>();
   const [cost, setCost] = useState<string | null>(null);
+  const [took, setTook] = useState<TicketStatsResult | null>(null);
   useEffect(() => {
     let live = true;
     setCost(null);
+    setTook(null);
     rpc.call("ticketCost", { itemId: item.id }).then((result) => {
       if (live) setCost(result.text);
     }, () => undefined);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const readStats = () => rpc.call("ticketStats", { itemId: item.id }).then((result) => {
+      if (!live) return;
+      setTook(result);
+      if (result?.usageState === "reading") timer = setTimeout(readStats, 1000);
+    }, () => undefined);
+    void readStats();
     return () => {
+      clearTimeout(timer);
       live = false;
     };
   }, [rpc, item.id]);
@@ -1392,6 +1764,7 @@ function ChangeNotePanel({ item, onClose, anchor }: { item: Item; onClose: () =>
           <p className="text-sm">{cost}</p>
         </section>
       )}
+      {took === null ? null : <TicketTook stats={took} />}
       <p className="mt-auto text-xs text-muted-foreground">
         Written by {note.by} on {new Date(note.at).toLocaleDateString(undefined, { day: "numeric", month: "long" })}.
       </p>
@@ -1448,7 +1821,7 @@ function Swimlanes({ state, rpc, run, onOpenTicket }: { state: FactoryState; rpc
             {lanes.map((lane) => {
               const inLane = open.filter((item) => item.lane === lane);
               // "In Progress" is every ticket in flight in the lane: lanes keep moving past a
-              // ticket waiting on their phone check, so several can be (founder).
+              // ticket waiting on their phone check, so several can be.
               const inFlight = inLane.filter((item) => item.status !== "queued");
               return (
                 <tr key={lane} className="border-t border-border align-top" data-testid="lane">
@@ -1468,6 +1841,10 @@ function Swimlanes({ state, rpc, run, onOpenTicket }: { state: FactoryState; rpc
 
 // -------------------------------------------------------------------- roles
 
+const ACCOUNT_NAMES: Record<string, string> = { "claude-code": "Claude", codex: "ChatGPT" };
+
+/** How much of each provider account's limits is used, so a used-up account is visible before an agent fails on it. */
+
 function Roles({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work: Promise<unknown>) => void }) {
   const [catalog, setCatalog] = useState<Catalog>({ providers: [], models: [] });
   const projectId = state.projectId;
@@ -1479,6 +1856,15 @@ function Roles({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work:
   const save = (config: Config) => run(rpc.call("saveConfig", { projectId, config }));
   const setRole = (id: string, patch: Partial<Role>) =>
     save({ ...state.config, roles: { ...state.config.roles, [id]: { ...state.config.roles[id]!, ...patch } } });
+  // Every role onto one account, whichever column holds its model there;
+  // a role with no model on it stays as it is.
+  const setAll = (providerId: string) =>
+    save({
+      ...state.config,
+      roles: Object.fromEntries(Object.entries(state.config.roles).map(([id, role]) => [id, roleOnProvider(role, providerId) ?? role])),
+    });
+  const accounts = catalog.providers.filter((provider) =>
+    Object.values(state.config.roles).some((role) => roleOnProvider(role, provider.id) !== null));
   const persistentRoles = new Set(Object.values(state.config.agents).map((agent) => agent.role));
   const roles = Object.entries(state.config.roles);
   const groups = [
@@ -1487,22 +1873,33 @@ function Roles({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work:
   ];
   return (
     <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <span>Each role runs on its active model; the other one takes over when the active one runs out of usage.</span>
+        <span className="ml-auto flex gap-1.5">
+          {accounts.map((provider) => (
+            <Button key={provider.id} type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" data-testid={`roles-all-${provider.id}`} onClick={() => setAll(provider.id)}>
+              Everyone on {provider.name}
+            </Button>
+          ))}
+        </span>
+      </div>
       <div className="overflow-x-auto rounded-lg border border-border">
-        <table className="w-full min-w-[700px] text-left text-sm">
+        <table className="w-full min-w-[880px] text-left text-sm">
           <thead className="bg-secondary/40 text-xs text-muted-foreground">
             <tr>
-              <th className="px-3 py-2 font-medium">Role</th>
-              <th className="px-3 py-2 font-medium">Model</th>
-              <th className="px-3 py-2 font-medium">Thinking</th>
-              <th className="px-3 py-2 font-medium">Backup model</th>
-              <th className="px-3 py-2 font-medium">Backup effort</th>
-              <th className="px-3 py-2 font-medium">When models are exhausted</th>
+              <th className="px-2 py-2 font-medium first:pl-3">Role</th>
+              <th className="px-2 py-2 font-medium first:pl-3">Active</th>
+              <th className="px-2 py-2 font-medium first:pl-3">Model 1</th>
+              <th className="px-2 py-2 font-medium first:pl-3">Thinking</th>
+              <th className="px-2 py-2 font-medium first:pl-3">Model 2</th>
+              <th className="px-2 py-2 font-medium first:pl-3">Thinking</th>
+              <th className="px-2 py-2 font-medium first:pl-3">When both run out</th>
             </tr>
           </thead>
           {groups.filter((group) => group.roles.length > 0).map((group) => (
             <tbody key={group.label}>
               <tr className="border-t border-border bg-secondary/40">
-                <th scope="rowgroup" colSpan={6} className="px-3 py-2 text-xs font-semibold">{group.label}</th>
+                <th scope="rowgroup" colSpan={7} className="px-3 py-2 text-xs font-semibold">{group.label}</th>
               </tr>
               {group.roles.map(([id, role]) => {
                 const models = catalog.models.filter((model) => role.providerId === "" || model.providerId === role.providerId);
@@ -1514,14 +1911,44 @@ function Roles({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work:
                 // Keep a saved value selectable even when the catalog does not list it.
                 const withCurrent = (values: string[], current: string) =>
                   current === "" || values.includes(current) ? values : [current, ...values];
+                const onSecond = role.useModel2 && role.fallbackModel !== "";
+                // The model not in use stays editable but reads as standing by.
+                const standingBy = "opacity-60 transition-opacity hover:opacity-100 focus-within:opacity-100";
                 return (
                   <tr key={id} className="border-t border-border" data-testid="role">
-                    <td className="px-3 py-2">
-                      <div className="font-medium">{role.label}</div>
+                    <td className="w-32 py-2 pl-3 pr-2">
+                      <div className="font-medium leading-snug">{role.label}</div>
                     </td>
-                    <td className="px-3 py-2">
-                      <select
-                        className={cn(selectClass, "w-56")}
+                    <td className="px-2 py-2">
+                      <div className="inline-flex overflow-hidden rounded-md border border-input text-xs" role="group" aria-label={`${role.label} active model`}>
+                        {([false, true] as const).map((second) => {
+                          const pressed = onSecond === second;
+                          const unavailable = second && role.fallbackModel === "";
+                          return (
+                            <button
+                              key={String(second)}
+                              type="button"
+                              className={cn(
+                                "h-7 w-8 font-medium",
+                                second && "border-l border-input",
+                                pressed ? "bg-foreground text-background" : "text-muted-foreground hover:bg-secondary",
+                                unavailable && "cursor-not-allowed opacity-40 hover:bg-transparent",
+                              )}
+                              aria-pressed={pressed}
+                              disabled={unavailable}
+                              title={unavailable ? "Choose a model 2 first" : `Run ${role.label} on model ${second ? 2 : 1}`}
+                              data-testid={`role-active-${second ? 2 : 1}`}
+                              onClick={() => setRole(id, { useModel2: second })}
+                            >
+                              {second ? 2 : 1}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </td>
+                    <td className={cn("px-2 py-2", onSecond && standingBy)}>
+                      <CellSelect
+                        className="w-40"
                         aria-label={`${role.label} model`}
                         value={role.model === "" ? "" : `${role.providerId}|${role.model}`}
                         onChange={(e) => {
@@ -1549,21 +1976,21 @@ function Roles({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work:
                               ))}
                           </optgroup>
                         ))}
-                      </select>
+                      </CellSelect>
                     </td>
-                    <td className="px-3 py-2">
-                      <select className={cn(selectClass, "w-24")} aria-label={`${role.label} thinking`} value={role.reasoningLevel} onChange={(e) => setRole(id, { reasoningLevel: e.target.value })}>
+                    <td className={cn("px-2 py-2", onSecond && standingBy)}>
+                      <CellSelect className="w-24" aria-label={`${role.label} thinking`} value={role.reasoningLevel} onChange={(e) => setRole(id, { reasoningLevel: e.target.value })}>
                         <option value="">Default</option>
                         {withCurrent(reasoning, role.reasoningLevel).map((level) => (
                           <option key={level} value={level}>
                             {level}
                           </option>
                         ))}
-                      </select>
+                      </CellSelect>
                     </td>
-                    <td className="px-3 py-2">
-                      <select
-                        className={cn(selectClass, "w-56")}
+                    <td className={cn("px-2 py-2", !onSecond && role.fallbackModel !== "" && standingBy)}>
+                      <CellSelect
+                        className="w-40"
                         aria-label={`${role.label} fallback`}
                         value={role.fallbackModel === "" ? "" : `${fallbackProvider}|${role.fallbackModel}`}
                         onChange={(e) => {
@@ -1572,10 +1999,12 @@ function Roles({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work:
                             fallbackProviderId: model === "" || providerId === role.providerId ? "" : providerId,
                             fallbackModel: model,
                             fallbackReasoningLevel: "",
+                            // With no model 2 the role can only run on model 1.
+                            ...(model === "" ? { useModel2: false } : {}),
                           });
                         }}
                       >
-                        <option value="">No backup</option>
+                        <option value="">None</option>
                         {role.fallbackModel !== "" &&
                         !catalog.models.some((m) => m.providerId === fallbackProvider && m.id === role.fallbackModel) ? (
                           <option value={`${fallbackProvider}|${role.fallbackModel}`}>
@@ -1593,11 +2022,11 @@ function Roles({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work:
                               ))}
                           </optgroup>
                         ))}
-                      </select>
+                      </CellSelect>
                     </td>
-                    <td className="px-3 py-2">
-                      <select
-                        className={cn(selectClass, "w-36 disabled:opacity-50")}
+                    <td className={cn("px-2 py-2", !onSecond && role.fallbackModel !== "" && standingBy)}>
+                      <CellSelect
+                        className="w-32"
                         aria-label={`${role.label} backup effort`}
                         value={role.fallbackModel === "" ? "" : role.fallbackReasoningLevel}
                         disabled={role.fallbackModel === ""}
@@ -1605,22 +2034,22 @@ function Roles({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work:
                       >
                         <option value="">{role.fallbackModel === ""
                           ? "—"
-                          : fallbackProvider === role.providerId && role.reasoningLevel !== "" ? "Use primary effort" : "Default"}</option>
+                          : fallbackProvider === role.providerId && role.reasoningLevel !== "" ? "Same as model 1" : "Default"}</option>
                         {withCurrent(fallbackReasoning, role.fallbackReasoningLevel).map((level) => (
                           <option key={level} value={level}>{level}</option>
                         ))}
-                      </select>
+                      </CellSelect>
                     </td>
-                    <td className="px-3 py-2">
-                      <select
-                        className={cn(selectClass, "w-32")}
+                    <td className="px-2 py-2">
+                      <CellSelect
+                        className="w-36"
                         aria-label={`${role.label} when models are exhausted`}
                         value={role.waitForReset ? "wait" : "ask"}
                         onChange={(e) => setRole(id, { waitForReset: e.target.value === "wait" })}
                       >
                         <option value="ask">Send to Architect</option>
                         <option value="wait">Wait for reset</option>
-                      </select>
+                      </CellSelect>
                     </td>
                   </tr>
                 );
@@ -1629,6 +2058,23 @@ function Roles({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work:
           ))}
         </table>
       </div>
+    </div>
+  );
+}
+
+/** A table select with room for its arrow, which native selects press against the edge. */
+function CellSelect({ className, children, ...props }: SelectHTMLAttributes<HTMLSelectElement>) {
+  return (
+    <div className={cn("relative", className)}>
+      <select
+        {...props}
+        className="h-8 w-full appearance-none truncate rounded-md border border-input bg-transparent pl-2.5 pr-7 text-xs text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {children}
+      </select>
+      <svg viewBox="0 0 16 16" className="pointer-events-none absolute right-2 top-1/2 size-3 -translate-y-1/2 text-muted-foreground" aria-hidden="true">
+        <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
     </div>
   );
 }
@@ -1755,10 +2201,12 @@ function usePanelWidth() {
     const startX = event.clientX;
     const startWidth = panel?.getBoundingClientRect().width ?? width;
     handle.setPointerCapture(event.pointerId);
+    // preventDefault above already stops a text selection starting from the drag. Never
+    // turn off selection on the whole page: when the end of a drag was missed, bb's text
+    // stayed unselectable until a reload.
     const body = document.body.style;
-    const before = { cursor: body.cursor, userSelect: body.userSelect };
+    const before = { cursor: body.cursor };
     body.cursor = "col-resize";
-    body.userSelect = "none";
     let latest = startWidth;
     const move = (moved: PointerEvent) => {
       latest = clamp(startWidth + (startX - moved.clientX), panel);
@@ -1768,13 +2216,14 @@ function usePanelWidth() {
       handle.removeEventListener("pointermove", move);
       handle.removeEventListener("pointerup", end);
       handle.removeEventListener("pointercancel", end);
+      handle.removeEventListener("lostpointercapture", end);
       body.cursor = before.cursor;
-      body.userSelect = before.userSelect;
       save(latest);
     };
     handle.addEventListener("pointermove", move);
     handle.addEventListener("pointerup", end);
     handle.addEventListener("pointercancel", end);
+    handle.addEventListener("lostpointercapture", end);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const step = event.shiftKey ? 64 : 16;
@@ -1830,7 +2279,7 @@ function InboxPage() {
       setOpenId(after.find((id) => ids.includes(id)) ?? null);
       // They dealt with it: the files they had open beside it (a before/after
       // image, a plan) close, tabs and all, and so does the panel. A terminal
-      // such as Run stays open (founder).
+      // such as Run stays open.
       const tabs = appPanel.getTabs();
       // A check image opens in the factory's own viewer, a plugin tab.
       const files = tabs.tabs.filter((tab) => tab.detail.kind === "file" || (tab.detail.kind === "plugin" && tab.detail.pluginId === pluginId));
@@ -1857,13 +2306,13 @@ function InboxPage() {
     <div className="flex h-full min-h-0 flex-1">
       {ticketPanel.panel}
       <div className={cn("min-w-0 flex-1", open !== null && "hidden lg:block")}>
-        <Page title="Inbox" width={open === null ? "max-w-5xl" : "max-w-xl"} error={error} aside={<span className="text-sm text-muted-foreground">{waiting(state.inbox) === 0 ? "Nothing needs you" : `${waiting(state.inbox)} waiting`}</span>}>
-          <div className={cn("grid gap-6", open === null && "lg:grid-cols-2")}>
+        <Page title="Inbox" width={open === null ? "max-w-2xl" : "max-w-xl"} error={error} aside={<span className="text-sm text-muted-foreground">{waiting(state.inbox) === 0 ? "Nothing needs you" : `${waiting(state.inbox)} waiting`}</span>}>
+          <div className="grid gap-6">
             {SECTIONS.map((column) => {
               const entries = state.inbox.filter((entry) => column.kinds.includes(entry.kind));
               if (column.id === "fyi" && entries.length === 0) return null;
               return (
-                <section key={column.id} className={cn("space-y-2", column.id === "fyi" && open === null && "lg:col-span-2")} data-testid={`inbox-column-${column.id}`}>
+                <section key={column.id} className="space-y-2" data-testid={`inbox-column-${column.id}`}>
                   <h2 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                     {column.title}
                     {entries.length === 0 ? null : <span className="rounded-full bg-secondary px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-secondary-foreground">{entries.length}</span>}
@@ -1917,7 +2366,7 @@ function InboxPage() {
               ×
             </button>
           </div>
-          <InboxCard key={open.id} entry={open} rpc={rpc} run={run} />
+          <InboxCard key={open.id} entry={open} rpc={rpc} run={run} hostId={state.hostId} />
         </aside>
       )}
     </div>
@@ -1938,7 +2387,7 @@ function SwimlanesPage() {
   );
 }
 
-/** Every ticket, grouped by status then priority, in the order they drag (founder). */
+/** Every ticket, grouped by status then priority, in the order they drag. */
 /** The tickets pages share one frame: the project's tickets, the panel, and what to say when there are none. */
 function TicketsPage({ title, closed, children }: { title: string; closed: boolean; children: (props: { rpc: Rpc; projectId: string; data: NonNullable<ReturnType<typeof useTickets>["data"]>; openKey: string | null; open: (key: string) => void; close: () => void; run: (work: Promise<unknown>) => void }) => ReactNode }) {
   const { rpc, state, error, run, selectProject } = useFactory();
@@ -1970,9 +2419,9 @@ function TicketsPage({ title, closed, children }: { title: string; closed: boole
   );
 }
 
-/** The backlog as a board: Bugs & tech debt, Product backlog and Ideas, a row per status (founder). */
+/** The backlog as a board: Bugs & tech debt, Product backlog and Ideas, a row per status. */
 function BacklogPage() {
-  // The New ticket form, open instead of a ticket panel (founder).
+  // The New ticket form, open instead of a ticket panel.
   const [creating, setCreating] = useState(false);
   return (
     <TicketsPage title="Backlog" closed={false}>
@@ -2022,7 +2471,7 @@ function BacklogPage() {
   );
 }
 
-/** Finished work: done and canceled tickets, newest first (founder). */
+/** Finished work: done and canceled tickets, newest first. */
 function DonePage() {
   return (
     <TicketsPage title="Done" closed>
@@ -2031,8 +2480,15 @@ function DonePage() {
   );
 }
 
+function PerformancePage() {
+  const { rpc, state, error, selectProject } = useFactory();
+  return (
+    <PerformanceView rpc={rpc} projectId={state?.projectId ?? null} error={error} picker={state === null ? null : <ProjectPicker state={state} selectProject={selectProject} />} />
+  );
+}
+
 /**
- * The backlog's categories, left to right (founder): the Backlog
+ * The backlog's categories, left to right: the Backlog
  * page's columns and the values a backlog ticket's category may take.
  */
 function BacklogCategoriesSettings({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work: Promise<unknown>) => void }) {
@@ -2115,14 +2571,24 @@ function BacklogCategoriesSettings({ state, rpc, run }: { state: FactoryState; r
 
 function OtherSettings({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run: (work: Promise<unknown>) => void }) {
   const [chime, setChime] = useState(chimeOn);
-  const [ticketUrl, setTicketUrl] = useState(state.config.ticketUrl);
   const { projectId } = state;
-  const saveUrl = () => {
-    if (projectId === null || ticketUrl.trim() === state.config.ticketUrl) return;
-    run(rpc.call("saveConfig", { projectId, config: { ...state.config, ticketUrl: ticketUrl.trim() } }));
-  };
   return (
     <div className="space-y-4 rounded-lg border border-border p-4 text-sm">
+      <label className="flex items-start gap-2">
+        <input
+          type="checkbox"
+          className="mt-0.5"
+          checked={state.config.fullAccess}
+          onChange={(e) => projectId !== null && run(rpc.call("saveConfig", { projectId, config: { ...state.config, fullAccess: e.target.checked } }))}
+          aria-label="Full access for every agent"
+        />
+        <span>
+          <span className="font-medium">Full access for every agent</span>
+          <span className="block text-xs text-muted-foreground">
+            Agents run commands without permission checks, as in Claude Code's bypass mode. Running agents switch on their next message.
+          </span>
+        </span>
+      </label>
       <div className="flex flex-wrap items-center gap-2">
         <label className="flex items-center gap-2">
           <input
@@ -2139,20 +2605,84 @@ function OtherSettings({ state, rpc, run }: { state: FactoryState; rpc: Rpc; run
           Hear it
         </button>
       </div>
+    </div>
+  );
+}
+
+/**
+ * Sign-ins the factory's agents depend on: Droid has no
+ * Login button in bb, so its sign-in starts here; and the Slack link for urgent
+ * pings, which used to sit alone on a second settings page.
+ */
+function SignInsSettings({ rpc, run }: { rpc: Rpc; run: (work: Promise<unknown>) => void }) {
+  type SignIns = Awaited<ReturnType<typeof rpc.call<"signIns">>>;
+  const [signIns, setSignIns] = useState<SignIns | null>(null);
+  const [slack, setSlack] = useState("");
+  const kind = signIns?.droid.kind;
+  useEffect(() => {
+    let live = true;
+    const read = () => void rpc.call("signIns", {}).then((next) => live && setSignIns(next)).catch(() => undefined);
+    read();
+    // Watch while a code waits for their approval, so the page says when it went through.
+    const timer = kind === "starting" || kind === "waiting" ? setInterval(read, 2000) : null;
+    return () => {
+      live = false;
+      if (timer !== null) clearInterval(timer);
+    };
+  }, [rpc, kind]);
+  const droid = signIns?.droid;
+  return (
+    <div className="space-y-4 rounded-lg border border-border p-4 text-sm" data-testid="sign-ins">
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-3">
+          <span>Factory (Droid)</span>
+          <button
+            type="button"
+            className="rounded-md border border-border px-3 py-1 text-xs"
+            data-testid="droid-sign-in"
+            onClick={() => run(rpc.call("startDroidLogin", {}).then(setSignIns))}
+          >
+            {droid?.kind === "waiting" ? "Get a new code" : "Sign in to Factory"}
+          </button>
+        </div>
+        {droid?.kind === "starting" && <p className="text-xs text-muted-foreground">Asking Factory for a code…</p>}
+        {droid?.kind === "waiting" && (
+          <p className="text-xs">
+            Open{" "}
+            <a className="underline" href={droid.url} target="_blank" rel="noreferrer">
+              {droid.url}
+            </a>
+            , check it shows the account with your Factory plan, and approve code <strong>{droid.code}</strong>. This page says when it went through.
+          </p>
+        )}
+        {droid?.kind === "signed-in" && <p className="text-xs text-muted-foreground">Signed in. Droid threads can run again; retry any that failed.</p>}
+        {droid?.kind === "failed" && <p className="text-xs text-destructive">{droid.message}</p>}
+        <p className="text-xs text-muted-foreground">Use this when a Droid thread fails with &ldquo;Authentication required&rdquo;.</p>
+      </div>
       <label className="block space-y-1">
-        <span>Link for a ticket</span>
+        <span>Slack link for urgent pings {signIns?.slackLinkSaved ? "(saved)" : "(not set)"}</span>
         <input
           className="block w-full max-w-xl rounded-md border border-input bg-transparent px-3 py-1.5 text-sm outline-none focus-visible:border-ring"
-          value={ticketUrl}
-          placeholder="https://linear.app/your-team/issue/{key}"
-          data-testid="ticket-url"
-          onChange={(event) => setTicketUrl(event.target.value)}
-          onBlur={saveUrl}
+          type="password"
+          value={slack}
+          placeholder={signIns?.slackLinkSaved ? "Saved; paste a new link to replace it" : "https://hooks.slack.com/services/…"}
+          data-testid="slack-link"
+          onChange={(event) => setSlack(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter") saveUrl();
+            if (event.key === "Enter" && slack.trim() !== "") run(rpc.call("saveSlackLink", { url: slack }).then((next) => { setSignIns(next); setSlack(""); }));
+          }}
+          onBlur={() => {
+            if (slack.trim() !== "") run(rpc.call("saveSlackLink", { url: slack }).then((next) => { setSignIns(next); setSlack(""); }));
           }}
         />
-        <span className="block text-xs text-muted-foreground">Where the arrow on a ticket goes. {"{key}"} becomes the ticket's number.</span>
+        <span className="block text-xs text-muted-foreground">
+          A Slack incoming webhook. Asks that need you now also ping you there.{" "}
+          {signIns?.slackLinkSaved && (
+            <button type="button" className="underline" onClick={() => run(rpc.call("saveSlackLink", { url: null }).then(setSignIns))}>
+              Remove it
+            </button>
+          )}
+        </span>
       </label>
     </div>
   );
@@ -2162,7 +2692,7 @@ function SettingsPage() {
   const { rpc, state, error, run, selectProject } = useFactory();
   if (state === null) return <Loading error={error} />;
   return (
-    <Page title="Factory settings" width="max-w-5xl" error={error} aside={<ProjectPicker state={state} selectProject={selectProject} />}>
+    <Page title="Factory settings" width="max-w-6xl" error={error} aside={<ProjectPicker state={state} selectProject={selectProject} />}>
       {state.projectId === null ? (
         <Empty>Add a project to bb to start a factory.</Empty>
       ) : (
@@ -2173,10 +2703,13 @@ function SettingsPage() {
           <Section title="Who plays each role">
             <Roles state={state} rpc={rpc} run={run} />
           </Section>
+          <Section title="Sign-ins">
+            <SignInsSettings rpc={rpc} run={run} />
+          </Section>
           <Section title="Backlog">
             <BacklogCategoriesSettings state={state} rpc={rpc} run={run} />
           </Section>
-          <Section title="Other settings">
+          <Section title="Access and alerts">
             <OtherSettings state={state} rpc={rpc} run={run} />
           </Section>
         </>
@@ -2363,7 +2896,7 @@ function useAgentsBadge() {
   const { agents } = useAgents();
   const unread = agents.filter((agent) => agent.thread?.isUnread === true).length;
   if (unread > 0) return { count: unread, label: `${unread} agent${unread === 1 ? "" : "s"} with unread messages` };
-  // A green dot while an agent works (founder); WORKING_DOT_CSS colours it.
+  // A green dot while an agent works; WORKING_DOT_CSS colours it.
   const working = agents.filter((agent) => agent.thread?.status === "active").length;
   return working === 0 ? null : { label: `${working} agent${working === 1 ? "" : "s"} working` };
 }
@@ -2428,30 +2961,28 @@ function useInboxBadge() {
 
 /**
  * bb clips every mention pill to one line. A Reply pill names the question it
- * answers, so ours wrap instead and show the whole question (founder).
+ * answers, so ours wrap instead and show the whole question.
  */
 const REPLY_PILL_CSS = `
-/* bb draws badges in grey or amber only; working and moving are green, dot or count. */
-button[aria-label^="Board,"][aria-label$=" moving"] [data-nav-rail-badge] span,
-button[aria-label^="Board,"][aria-label$=" moving"] [data-nav-rail-badge]:empty,
+/* bb draws badges in grey or amber only; agents working are green, dot or count. The Board badge's colours come from boardBadgeCss. */
 button[aria-label^="Agents,"][aria-label$=" working"] [data-nav-rail-badge] span,
 button[aria-label^="Agents,"][aria-label$=" working"] [data-nav-rail-badge]:empty { background: #10b981 !important; }
 .prompt-mention-pill[data-prompt-mention-resource*='"pluginId":"solo-factor"'] { border-radius: 0.5rem; white-space: normal; }
 .prompt-mention-pill[data-prompt-mention-resource*='"pluginId":"solo-factor"'] .truncate { overflow: visible; text-overflow: clip; white-space: normal; }
 `;
 function ReplyPillStyle() {
-  return <style data-solo-factor-reply-pill="">{REPLY_PILL_CSS}</style>;
+  return <style data-solo-factor-reply-pill="">{`${REPLY_PILL_CSS}\n${boardBadgeCss()}`}</style>;
 }
 
 /**
  * Check images open in bb's file panel with this viewer: it opens at the
  * panel's width, then zooms in place (the + and − buttons, pinch or Ctrl/⌘-scroll
  * around the pointer, double-click) and pans by dragging. bb's own preview only
- * opens a lightbox that shrinks a tall sheet to fit (founder).
+ * opens a lightbox that shrinks a tall sheet to fit.
  */
 const IMAGE_VIEWER_ID = "check-image";
 const ZOOM_STEPS = [1, 1.5, 2, 3, 4, 6, 8];
-/** Opens at fit-to-width: a sheet is one before/after pair per row, two phones wide (founder). */
+/** Opens at fit-to-width: a sheet is one before/after pair per row, two phones wide. */
 const DEFAULT_ZOOM = 1;
 
 function ImageViewer({ path, source }: PluginFileOpenerProps) {
@@ -2590,6 +3121,7 @@ export default definePluginApp((app) => {
   app.slots.navPanel({ id: "factory-lanes", title: "Board", icon: "Workflow", path: "factory-lanes", component: SwimlanesPage, experimental_useBadge: useSwimlanesBadge });
   app.slots.navPanel({ id: "factory-backlog", title: "Backlog", icon: "ListTodo", path: "factory-backlog", component: BacklogPage });
   app.slots.navPanel({ id: "factory-done", title: "Done", icon: "CircleCheck", path: "factory-done", component: DonePage });
+  app.slots.navPanel({ id: "factory-performance", title: "Performance", icon: "ChartColumn", path: "factory-performance", component: PerformancePage });
   app.slots.navPanel({ id: "factory-agents", title: "Agents", icon: "Bot", path: "factory-agents", component: AgentsPage, experimental_sidebar: AgentsSidebar, experimental_useBadge: useAgentsBadge });
   app.slots.navPanel({ id: "factory-settings", title: "Factory settings", icon: "SlidersHorizontal", path: "factory-settings", component: SettingsPage });
 });

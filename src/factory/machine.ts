@@ -1,6 +1,6 @@
 /**
  * How full the founder's machine is, for the meter at the top of bb and the memory
- * on running ticket cards (founder). Everything here reads local
+ * on running ticket cards. Everything here reads local
  * tools (macOS's; on another system the memory fields come back empty and the
  * meter shows what it can); parsers are pure so tests can feed them real output.
  */
@@ -88,4 +88,72 @@ export async function readMachine(checkouts: string[]): Promise<MachineReading> 
     disk: disk === null ? { freeGb: null, totalGb: null } : { freeGb: (disk.bavail * disk.bsize) / GB, totalGb: (disk.blocks * disk.bsize) / GB },
     checkouts: memoryByCheckout(checkouts, parseCwds(cwds), parseRss(rss)),
   };
+}
+
+/** `ps -o etime=`: "[[dd-]hh:]mm:ss" -> seconds, or null. */
+export function parseEtime(text: string): number | null {
+  const parts = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(text.trim());
+  if (parts === null) return null;
+  return Number(parts[1] ?? 0) * 86_400 + Number(parts[2] ?? 0) * 3_600 + Number(parts[3]) * 60 + Number(parts[4]);
+}
+
+/**
+ * Commands that need Docker now or will in a moment. Quitting Docker under a
+ * CI job or a deploy only sends it to open Docker again.
+ */
+export const DOCKER_BUSY_COMMANDS = [
+  /\bRunner\.(?:Worker|Listener)\b/, // a GitHub Actions job on this machine
+  /(?:^|\/)supabase(?:\s|$)/, // Supabase CLI: functions deploy, start, db
+  /(?:^|\/)docker(?:-compose)?\s+(?:build|buildx|compose|run|pull|push)\b/,
+  /\bscripts\/factory\/turn\.mjs\b/, // queued for a deploy, ship or shared-server turn
+];
+
+/** Docker opened this recently may be starting for a task. */
+export const DOCKER_FRESH_SECONDS = 30 * 60;
+/** At most one quit an hour, so a reopen-quit cycle cannot flap. */
+export const DOCKER_QUIT_EVERY_MS = 60 * 60_000;
+
+/** Why an idle Docker must stay open, or null when it may be quit. */
+export function dockerQuitHold(input: { dockerAgeSeconds: number; msSinceLastQuit: number | null; commands: string[] }): string | null {
+  if (input.dockerAgeSeconds < DOCKER_FRESH_SECONDS) return "opened in the last 30 minutes";
+  if (input.msSinceLastQuit !== null && input.msSinceLastQuit < DOCKER_QUIT_EVERY_MS) return "quit within the last hour";
+  const busy = input.commands.find((command) => DOCKER_BUSY_COMMANDS.some((pattern) => pattern.test(command)));
+  return busy === undefined ? null : "a command that needs Docker is running or queued";
+}
+
+/** A Supabase CLI test database: `supabase db start` leaves one running, and it starts again whenever Docker does. */
+const TEST_DB_CONTAINER = /^supabase_db_/;
+/**
+ * Connections someone is using. Counters cannot tell: the container's health
+ * check and its pg_cron jobs connect around the clock. Asked from template1 so
+ * the question stays out of the database being asked about.
+ */
+export const TEST_DB_CONNECTIONS_SQL =
+  "select count(*) from pg_stat_activity where pid <> pg_backend_pid() and coalesce(backend_type, 'client backend') = 'client backend' and coalesce(application_name, '') not like 'pg_cron%'";
+/** Unused this long, a test database may be stopped (its data stays). */
+export const TEST_DB_IDLE_MS = 30 * 60_000;
+/** A longer gap between looks (the machine slept, the factory restarted) proves nothing, so the clock starts over. */
+export const TEST_DB_LOOK_GAP_MS = 5 * 60_000;
+
+export interface TestDbIdle {
+  containers: string;
+  since: number;
+  lastLook: number;
+}
+
+/** True when test databases are all that Docker runs. */
+export function onlyTestDatabases(containers: string[]): boolean {
+  return containers.length > 0 && containers.every((name) => TEST_DB_CONTAINER.test(name));
+}
+
+/** One look at the running containers: since when nobody has used the test databases, or null when they are in use or not alone. */
+export function lookAtTestDb(previous: TestDbIdle | null, look: { containers: string[]; connections: number | null; now: number }): TestDbIdle | null {
+  if (!onlyTestDatabases(look.containers) || look.connections !== 0) return null;
+  const containers = [...look.containers].sort().join(" ");
+  const continues = previous !== null && previous.containers === containers && look.now - previous.lastLook <= TEST_DB_LOOK_GAP_MS;
+  return { containers, since: continues ? previous.since : look.now, lastLook: look.now };
+}
+
+export function testDbUnused(idle: TestDbIdle | null): boolean {
+  return idle !== null && idle.lastLook - idle.since >= TEST_DB_IDLE_MS;
 }

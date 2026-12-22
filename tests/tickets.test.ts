@@ -1,6 +1,7 @@
 // The ticket file library: format round-trips, key allocation under
 // concurrency and rank moves.
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -187,6 +188,36 @@ describe("TicketStore", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]!.paths).toEqual(["Tickets/APP-1 - A/ticket.md", "Tickets/APP-2 - B/ticket.md"]);
     expect(calls[0]!.message).toContain("Tickets: 2 changes");
+  });
+
+  it("reads the exact filing time from the vault commit, alone or in a batch, and gives null without one", async () => {
+    const vault = mkdtempSync(join(tmpdir(), "tickets-git-"));
+    const root = join(vault, "Tickets");
+    mkdirSync(root);
+    const git = (...args: string[]) => execFileSync("git", ["-C", vault, ...args], { encoding: "utf8" });
+    git("init", "-q");
+    const filedAt = new Date(2026, 11, 8, 12, 2, 0).getTime();
+    const sync = async (paths: string[], message: string) => {
+      git("add", ...paths);
+      const when = `${Math.floor(filedAt / 1000)} -0500`;
+      execFileSync("git", ["-C", vault, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", message], {
+        env: { ...process.env, GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when },
+      });
+    };
+    const tickets = new TicketStore({ root, vaultRoot: vault, prefix: "APP", now: () => filedAt, syncDelayMs: 10_000, sync });
+    const one = await tickets.create({ type: "bug", title: "Alone", priority: "high" }, "Architect");
+    await tickets.flush();
+    const two = await tickets.create({ type: "bug", title: "B", priority: "high" }, "Architect");
+    const three = await tickets.create({ type: "bug", title: "C", priority: "high" }, "Architect");
+    await tickets.flush();
+    expect(await tickets.filedAt(one.key, one.created)).toBe(filedAt);
+    expect(await tickets.filedAt(two.key, two.created)).toBe(filedAt);
+    expect(await tickets.filedAt(three.key, three.created)).toBe(filedAt);
+    // A key with no filing commit, and a day that disagrees with created, give null.
+    expect(await tickets.filedAt("APP-99", "2026-12-08")).toBeNull();
+    expect(await tickets.filedAt(one.key, "2026-12-07")).toBeNull();
+    // No git history at all.
+    expect(await store().filedAt("APP-1", null)).toBeNull();
   });
 
   it("requires one of the project's categories for a backlog ticket, and keeps it in the file", async () => {

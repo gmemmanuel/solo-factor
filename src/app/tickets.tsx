@@ -20,18 +20,19 @@ const STATUSES: TicketStatus[] = ["filed", "backlog", "later", "done", "canceled
 const PRIORITIES: TicketPriority[] = ["urgent", "high", "normal", "low"];
 const TYPES: TicketType[] = ["feature", "improvement", "bug", "small-bug", "chore"];
 const OPEN_STATUSES: TicketStatus[] = ["filed", "backlog", "later"];
-/** Statuses that take a ticket off the Board (founder); "in progress" is derived, never set. */
+/** Statuses that take a ticket off the Board; "in progress" is derived, never set. */
 const OFF_BOARD: ReadonlySet<TicketStatus> = new Set(["backlog", "later", "done", "canceled"]);
 
 export const STATUS_TITLE: Record<TicketStatus, string> = { filed: "Filed", backlog: "Backlog", later: "Later", done: "Done", canceled: "Canceled" };
 const PRIORITY_TITLE: Record<TicketPriority, string> = { urgent: "Urgent", high: "High", normal: "Normal", low: "Low" };
-const TYPE_TITLE: Record<TicketType, string> = { feature: "Feature", improvement: "Improvement", bug: "Bug", "small-bug": "Small bug", chore: "Chore" };
+const TYPE_TITLE: Record<TicketType, string> = { feature: "Feature", improvement: "Improvement", bug: "Bug", "small-bug": "Small bug", chore: "Chore", experiment: "Experiment" };
 const TYPE_STYLE: Record<TicketType, string> = {
   feature: "border-violet-500/40 text-violet-700 dark:text-violet-300",
   improvement: "border-sky-500/40 text-sky-700 dark:text-sky-300",
   bug: "border-red-500/40 text-red-700 dark:text-red-300",
   "small-bug": "border-orange-500/40 text-orange-700 dark:text-orange-300",
   chore: "border-border text-muted-foreground",
+  experiment: "border-teal-500/40 text-teal-700 dark:text-teal-300",
 };
 const LIVE_STYLE: Record<Live["state"], string> = {
   "in-progress": "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
@@ -241,7 +242,7 @@ function boardOrder(a: TicketRow, b: TicketRow): number {
 }
 
 /**
- * The Backlog as a board (founder): a column per backlog category,
+ * The Backlog as a board: a column per backlog category,
  * in the configured order (for example Ideas, Product backlog, Bugs & tech debt),
  * and a row per priority, empty priorities hidden. Only status backlog shows:
  * filed and parked (later) work lives on the Board. On a phone the columns

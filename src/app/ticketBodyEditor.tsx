@@ -1,5 +1,5 @@
 // The ticket text, edited as rich text (founder): headings, bold,
-// lists and links show formatted while they types; "## " or "- " converts in
+// lists and links show formatted while they type; "## " or "- " converts in
 // place; a toolbar and the usual shortcuts do the rest. What is saved is
 // markdown, unchanged wherever they did not edit (markdownEditor.ts).
 //

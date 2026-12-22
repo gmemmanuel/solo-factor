@@ -3,6 +3,7 @@
 // replaced atomically, and changed paths are committed to the vault in
 // batches by the project's publish command. Readers (scripts, skills, a notes app)
 // read the files directly.
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import {
@@ -130,6 +131,32 @@ export class TicketStore {
     const run = previous.catch(() => undefined).then(work);
     locks.set(this.root, run.catch(() => undefined));
     return run;
+  }
+
+  /**
+   * The exact time a ticket was filed, from the vault commit that recorded it
+   * ("Tickets: KEY filed", alone or inside a batch). The ticket itself keeps only
+   * the date, which read as midnight made a ticket filed at noon look 12 hours
+   * older. Null when no such commit exists (imported
+   * tickets, a folder with no sync, a commit still pending) or when its day is
+   * not the ticket's created date.
+   */
+  filedAt(key: string, created: string | null): Promise<number | null> {
+    return new Promise((done) => {
+      execFile(
+        "git",
+        ["-C", this.vaultRoot, "log", "--format=%ct", "--fixed-strings", `--grep=${key} filed (`, "--", relative(this.vaultRoot, this.root) || "."],
+        { timeout: 10_000, maxBuffer: 1 << 20 },
+        (error, stdout) => {
+          if (error) return done(null);
+          const times = String(stdout).split("\n").map((line) => Number(line.trim())).filter((n) => Number.isFinite(n) && n > 0);
+          if (times.length === 0) return done(null);
+          const at = Math.min(...times) * 1000;
+          if (created !== null && today(at) !== created) return done(null);
+          done(at);
+        },
+      );
+    });
   }
 
   // ------------------------------------------------------------------ reading

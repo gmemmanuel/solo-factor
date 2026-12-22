@@ -55,14 +55,19 @@ Which skills a thread gets is decided in `server.ts` (`bb.agents.configure`), ke
 
 Per bb project, falling back to `src/factory/defaults.ts`:
 
-- **roles**: provider, model, thinking level, permission mode, and optional backup provider, model and effort. Factory settings lists roles used by persistent agents first, then worker roles.
+- **roles**: provider, model, thinking level, permission mode, and an optional second provider, model and effort (the `fallback*` fields). `useModel2` makes the second one active and the first its backup (`src/factory/roles.ts`); `bb solo-factor use-model` moves every role at once. Factory settings lists roles used by persistent agents first, then worker roles.
 - **stages**: label, role, one-line prompt naming a skill (a bundled `factory-*` process skill by default, a project's own after `bb solo-factor stage`), and whether it is a review.
 - **pipelines**: ordered stage lists. Defaults: `full`, `planned` (starts at plan review), `reviewed` (starts at build), `small-bug`.
 - **maxRunningStages** and **minFreeMemoryPercent**: a new stage starts only under the cap on working stages (default 16) and while the machine reports enough free memory (default 20%; macOS only, skipped where the reading is unavailable).
-- **watchCommand**, **ticketCostCommand**: optional project commands. The first runs every minute and sends each new line to the Architect; the second's first line shows on a shipped ticket's change note.
+- **laneLimits**: the most tickets a named lane may have working at once. Lanes not named have no limit.
+- **ticketRoles**: a model pinned for one ticket's stage (`bb solo-factor pin`).
+- **watchCommand**, **ticketCostCommand**, **fixesCommand**, **qaSpendCommand**, **checkDoneCommand**: optional project commands. The first runs every minute and sends each new line to the Mechanic (the Architect when there is none); the second's first line shows on a shipped ticket's change note; the next two feed optional charts on the Performance page (`YYYY-MM-DD<tab>what`, and `YYYY-MM-DD<tab>Claude credits<tab>everything else` in dollars); the last runs when a founder check closes, with `--checkout --key --outcome approved|returned`, so a project can release what the test held.
+- **fullAccess**, **quitIdleDocker**, **rotateAgentsAtTokens**: off by default. Full access runs every agent without permission checks, whatever its role says. `quitIdleDocker` lets the memory guard quit an idle Docker Desktop, and stop a local Supabase test database unused for 30 minutes, before it pauses a stage (macOS). Rotation replaces a standing agent's thread once its context passes the limit.
 - **agents**: standing agents, each with a role, a charter skill, and a memory file path in the repo.
 
 The Factory archives an Assessor thread after it copies available verdicts back and reports any missing packets. A provider limit parks the same assessor and notifies its requesting stage of the reason and retry time. BB queues the exact interrupted turn. The assessment record limits it to one automatic retry. A terminal failure returns any available verdicts and identifies missing packets for the requester. The transcript stays in BB’s archive.
+
+`bb solo-factor assess <dir> --provider <id> --model <id> [--effort <level>]` picks the reader for one batch, with no fallback model. Every finished batch adds a line to `readers.jsonl` beside its packets: the model asked for, the models the provider's own log says answered (`src/factory/servedModels.ts`, for Droid, Claude Code and Codex), and `confirmed` when they match. A second reader needs its own copy of the folder. The reader is told to stay in its folder; nothing enforces that under full access.
 
 ## Ticket lifecycle
 
@@ -86,12 +91,25 @@ Every state except `queued`, `done` and `cancelled` holds its lane and counts to
 - **Silence is handled.** A stage thread that goes idle without reporting gets one reminder. The second time, the ticket is `stalled` and the founder is told.
 - **A ticket's planner is its plan reviewer.** `factory_ask_owner` sends a stage's question to the thread of the nearest earlier review stage (else whoever queued the ticket, else the architect) and sets `with-planner`; the reply by `factory_message` to the stage's thread resumes it.
 - **Builder tiers.** A stage may name a role per plan tier (`tierRoles`); the ticket's tier picks it, and a ticket without one uses the stage's own role.
-- **Fallback on a usage limit.** A role may name a backup model. A model-specific cap can move Fable to Opus in the same chat. A reported account-wide Claude cap holds both models. A backup on another provider uses a replacement chat and handoff. New Factory threads prefer the backup while the original model is known to be capped.
+- **Fallback on a usage limit.** A role may name a second model. The Factory polls bb's usage limits every five minutes and starts new work on the other model when the active one's account is used up; limits survive a plugin reload, and a standing agent returns to its active model at the end of a turn once it has usage again. A model-specific cap can move Fable to Opus in the same chat. A reported account-wide Claude cap holds both models. A backup on another provider uses a replacement chat and handoff. New Factory threads prefer the backup while the original model is known to be capped.
 - **Stage failures.** A failure that survives provider recovery stays on the ticket and goes to the Architect. The Architect can retry the turn in BB or restart a missing stage from the Factory. Existing failure inbox rows still support their original retry action.
 - **Waiting for usage.** Roles may opt in to Wait for reset after their configured models are exhausted. The Factory records the exact failed request in SQLite. BB owns the durable retry queue and sends at the latest reported blocking reset plus 30 seconds. If the blocking windows omit a future reset, the Factory uses Claude’s five-hour reset from the failed turn’s error detail or schedules another attempt in an hour. `bb solo-factor quota wake-claude` applies after the founder switches accounts. It releases only the project's recorded Claude waits and starts a fresh Claude process on the active login. Leave BB's global Provider Retry disabled when Factory roles independently decide between a backup and a wait. When an identical retry is already queued, the Factory reuses its queue entry.
 - **Standing agent takeover.** From a chat in the previous agent's workspace on the newly configured provider, `bb solo-factor agent adopt <agent-id>` replaces the registration without calling the previous chat. The CLI prints the shared memory and source transcript. Automations address the role and follow the new registration.
 - **Tools are scoped.** Stage threads get report, ask and message. Standing agents also get enqueue and status. Other threads get nothing and use the CLI.
 - **The inbox spans projects.** It is the founder's single queue.
+
+## Memory, pauses and holds
+
+macOS only: where the free-memory reading is unavailable, none of this acts.
+
+- **Under the floor** (`minFreeMemoryPercent`), every 2 minutes at most, one running stage pauses: backlog bugs first, then the lowest priority. Never a ship stage, a stage whose background command is in flight, a ticket the founder is working with, or the last stage in flight. A pause stops the thread; the same thread carries on once memory is 5 points above the floor.
+- **Within 15 points of the floor**, stages start one a minute, so each start shows in the next reading.
+- **The founder's ticket goes first.** Writing in a ticket's thread, answering its inbox entry or sending check notes marks it (`founderAt`) until it finishes: it skips the floor and the cap. `bb solo-factor founder <KEY>` marks one by hand, `--off` undoes it.
+- **By hand:** `pause` frees a stage's memory now; `hold` keeps a ticket from starting or resuming, and lifts on its own after 30 minutes with memory back, or 4 hours; `hold --until-release` stays until `--release`.
+
+## What a ticket took
+
+`scripts/usage-scan.mjs` reads the session logs Claude Code and Codex keep under the home folder, in its own process, and caches what it counted beside the plugin's database. It keeps counts, times, models, session ids, branches and folders, never text. The first read can take minutes; later ones read only what was appended. `src/factory/ticketStats.ts` prices tokens from a table of list prices: a yardstick, not a bill. Models missing from the table count tokens but no cost.
 
 ## Issue owners
 

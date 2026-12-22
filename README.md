@@ -45,11 +45,21 @@ Everything here exists because something went wrong without it.
   for the reset or moves to its backup model; a dropped connection is
   retried; long commands run in terminals that outlive a turn; a stage that
   is waiting on another agent says so and is checked on.
-- **What it cost, and what is stuck.** A shipped ticket's change note can
-  show its cost, from a command you supply. A watch command, run every
-  minute, tells the Architect about a stall nobody is looking at. A meter at
-  the top of bb shows free memory and disk, and running tickets show the
-  memory their work holds.
+- **What each ticket took.** A shipped ticket's change note says how long it
+  took, where the time went (agents working, tests, CI, waiting for you), the
+  tokens its agents used and what those would cost at API list prices. A
+  **Performance** page shows merged work, tokens and ticket types by day,
+  week and month. The counts come from the logs Claude Code and Codex already
+  keep on your machine; only counts, times, models and folders are read, and
+  nothing leaves it.
+- **What is stuck.** A watch command, run every minute, tells the Mechanic
+  about a stall nobody is looking at. When the factory has room and nothing
+  planned to fill it, the Architect hears so.
+- **A machine you can still use.** A meter at the top of bb shows free memory
+  and disk. Below the memory floor the factory pauses the least important
+  running stage and resumes it in the same thread when memory frees. A ticket
+  you are working with yourself is never paused. You can also pause, hold or
+  pin a ticket, or cap a lane, by hand.
 - **An FYI section** in the inbox, for news with nothing to decide, and a
   broadcast that reaches every running stage at once when a rule changes or
   an outage ends.
@@ -62,15 +72,21 @@ Everything here exists because something went wrong without it.
   back.
 - **A model per role.** Strong models plan and review; cheaper ones build
   from a contract. Plans declare an implementer tier, and the tier picks the
-  builder. Each role can name a fallback for when a usage limit runs out.
+  builder. Each role can have two models: you choose which one runs, and the
+  other takes over when its account's usage runs out. The factory reads each
+  account's usage from bb, so new work avoids an account that is used up.
 - **One inbox.** Decisions arrive with the situation, the options as your
   users would experience them, and a recommendation. Your answer goes back
-  to the thread that asked. Stalls and failures land there too.
+  to the thread that asked. Stalls and failures land there too. Mockups open
+  from the entry, on a phone as well, and an urgent ask can also ping you in
+  Slack if you save a webhook link.
 - **An owner per ticket.** The agent that reviewed a ticket's plan fields
   its builder's questions and your feedback until it ships, so technical
   questions stop reaching you.
 - **You try it before it ships.** A ticket that changes a screen waits at a
-  gate with a before/after image, a test account and numbered steps.
+  gate with a before/after image, a test account and numbered steps. Send
+  notes back and the next check says what changed for each one. No agent can
+  undo your approval.
 - **Standing agents** that run for weeks, each with a memory file in your
   repository:
 
@@ -137,7 +153,8 @@ npm install
 bb plugin install .
 ```
 
-Pages appear in bb's navigation rail: **Inbox**, **Board**, **Backlog** and **Agents**. Pick your project.
+Pages appear in bb's navigation rail: **Inbox**, **Board**, **Backlog**, **Done**,
+**Performance** and **Agents**. Pick your project.
 
 **2. Start the Mechanic.** Agents → Mechanic → Start (or
 `bb solo-factor agent start mechanic`). Tell it:
@@ -161,7 +178,7 @@ make:
 
 | Choice | Its recommendation, usually |
 |---|---|
-| Which model plays each role, and its fallback | Strongest on Architect, plan review and code review; cheaper on tier 1 builds and ship |
+| Which model plays each role, and its second model | Strongest on Architect, plan review and code review; cheaper on tier 1 builds and ship |
 | What you must try before it ships | Anything that changes a screen or its words |
 | Who merges | The ship stage on green CI, once you have watched a few tickets |
 | What agents may do unasked in dev | Deploy to dev, seed test accounts; never touch production |

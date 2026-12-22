@@ -17,6 +17,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
     "plan-review": {
       label: "Issue owner",
@@ -28,6 +29,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
     build: {
       label: "Full-stack builder, tier 1",
@@ -39,6 +41,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
     "build-tier-2": {
       label: "Full-stack builder, tier 2",
@@ -50,6 +53,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
     "build-tier-3": {
       label: "Full-stack builder, tier 3",
@@ -61,6 +65,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
     "ui-build": {
       label: "UI builder, tier 1",
@@ -72,6 +77,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
     "ui-build-tier-2": {
       label: "UI builder, tier 2",
@@ -83,6 +89,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
     "code-review": {
       label: "Code reviewer",
@@ -94,6 +101,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
     ship: {
       label: "Shipper",
@@ -105,6 +113,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
     deployer: {
       label: "Deployer",
@@ -116,6 +125,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
     observer: {
       label: "Observer",
@@ -127,6 +137,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
     "mechanic": {
       label: "Mechanic",
@@ -138,6 +149,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
     cleaner: {
       label: "Cleaner",
@@ -149,6 +161,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
     integrator: {
       label: "Integrator",
@@ -160,6 +173,7 @@ export const DEFAULT_CONFIG: Config = {
       fallbackModel: "",
       fallbackReasoningLevel: "",
       waitForReset: false,
+      useModel2: false,
     },
   },
   stages: {
@@ -232,11 +246,16 @@ export const DEFAULT_CONFIG: Config = {
     "small-bug": ["fix"],
   },
   defaultPipeline: "planned",
-  ticketUrl: "",
   trackerStatesCommand: "",
   checkVerifyCommand: "",
+  checkDoneCommand: "",
   watchCommand: "",
+  rotateAgentsAtTokens: 0,
+  ticketRoles: {},
   ticketCostCommand: "",
+  fixesCommand: "",
+  qaSpendCommand: "",
+  quitIdleDocker: false,
   ticketsPath: "",
   vaultSyncCommand: "",
   ticketKeyPrefix: "",
@@ -249,6 +268,8 @@ export const DEFAULT_CONFIG: Config = {
   maxActiveItems: 8,
   maxRunningStages: 16,
   minFreeMemoryPercent: 20,
+  fullAccess: false,
+  laneLimits: {},
   agents: {
     architect: {
       label: "Architect",

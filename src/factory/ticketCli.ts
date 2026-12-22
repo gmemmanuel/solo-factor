@@ -6,7 +6,7 @@ import { parsePriority, parseStatus, parseType, TicketError, type TicketPatch, t
 import { CLOSED_TICKET_STATUSES, type RankMove, type Ticket } from "./tickets.js";
 
 export const TICKET_USAGE = [
-  "bb solo-factor ticket new --type feature|improvement|bug|small-bug|chore --title <text> --priority urgent|high|normal|low [--status filed|backlog|later] [--category <id>] [--project-name <workstream>] [--blocked-by <KEY>]… [--body <markdown> | --body-file <path>]",
+  "bb solo-factor ticket new --type feature|improvement|bug|small-bug|chore|experiment --title <text> --priority urgent|high|normal|low [--status filed|backlog|later] [--category <id>] [--project-name <workstream>] [--blocked-by <KEY>]… [--body <markdown> | --body-file <path>]",
   "bb solo-factor ticket show <KEY> [--json]",
   "bb solo-factor ticket list [--status <status>]… [--type <type>]… [--all] [--json]",
   "bb solo-factor ticket set <KEY> [--status <s>] [--priority <p>] [--type <t>] [--category <id|none>] [--project-name <workstream|none>] [--title <text>] [--branch <name|none>] [--pr <number|none>] [--duplicate-of <KEY|none>] [--body <markdown> | --body-file <path>]   # the body replaces the old one: read it first",
