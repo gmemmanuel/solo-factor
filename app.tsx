@@ -23,6 +23,8 @@ import { clearCentre } from "./lib/meter-place";
 import type { Attachment, Config, InboxEntry, Item, Role } from "./src/factory/model";
 import { roleOnProvider } from "./src/factory/roles";
 import { prFromReport } from "./src/factory/pr";
+import { keepComposerFocus } from "./src/app/composerActions";
+import { ConversationPage } from "./src/app/conversations";
 import { PerformanceView } from "./src/app/performance";
 import { linkLocalPaths, localPathOf } from "./src/app/localLinks";
 import { RUN_LINK_FILE, RUN_SETTINGS_FILE, RUN_TERMINAL_TITLE, parsePreRun, parseRunCommand, parseRunLink, preRunPrefix } from "./src/factory/runScript";
@@ -236,7 +238,7 @@ function RunWatch() {
 
 // ------------------------------------------------------------- machine meter
 
-type MachineState = { memory: { freePercent: number | null; totalGb: number; swapUsedGb: number | null; swapTotalGb: number | null }; disk: { freeGb: number | null; totalGb: number | null }; items: Record<string, number> };
+type MachineState = { cpu: { busyPercent: number | null; processes: { name: string; percent: number }[] }; memory: { freePercent: number | null; totalGb: number; swapUsedGb: number | null; swapTotalGb: number | null }; disk: { freeGb: number | null; totalGb: number | null }; items: Record<string, number> };
 let machine: MachineState | null = null;
 const machineListeners = new Set<() => void>();
 function useMachine(): MachineState | null {
@@ -256,7 +258,7 @@ const LEVEL_STYLE: Record<Level, string> = {
   low: "text-amber-600 dark:text-amber-400",
   critical: "text-red-600 dark:text-red-400",
 };
-/** Thresholds match the CI gate (25% free memory) and the Cleaner's 5 GB disk floor; amber disk under 10 GB. */
+/** Thresholds match the CI gate (25% free memory) and the Compute Wizard's 5 GB disk floor; amber disk under 10 GB. */
 function memoryLevel(freePercent: number | null): Level {
   if (freePercent === null) return "ok";
   return freePercent < 10 ? "critical" : freePercent < 25 ? "low" : "ok";
@@ -329,10 +331,12 @@ function MachineMeter() {
     };
   }, [rpc]);
   if (state === null) return null;
-  const { memory, disk } = state;
+  const { cpu, memory, disk } = state;
   const usedGb = memory.freePercent === null ? null : (memory.totalGb * (100 - memory.freePercent)) / 100;
   const swap = memory.swapUsedGb === null || memory.swapUsedGb < 0.05 ? "" : ` · swap ${gb(memory.swapUsedGb)} GB`;
   const title = [
+    cpu.busyPercent === null ? null : `CPU: ${cpu.busyPercent}% busy across all cores over the last short sample`,
+    cpu.processes.length ? `Busiest processes (% of one core): ${cpu.processes.map(({ name, percent }) => `${name} ${Math.round(percent)}%`).join(", ")}` : null,
     usedGb === null ? null : `Memory: ${gb(usedGb)} of ${gb(memory.totalGb)} GB in use (${memory.freePercent}% free)`,
     memory.swapUsedGb === null ? null : `Swap: ${gb(memory.swapUsedGb)} of ${gb(memory.swapTotalGb ?? 0)} GB`,
     disk.freeGb === null ? null : `Disk: ${gb(disk.freeGb)} GB free of ${gb(disk.totalGb ?? 0)} GB`,
@@ -347,6 +351,10 @@ function MachineMeter() {
       title={title}
       data-testid="machine-meter"
     >
+      {cpu.busyPercent === null ? null : (
+        <span className="text-muted-foreground" data-testid="machine-cpu">CPU {cpu.busyPercent}%</span>
+      )}
+      {cpu.busyPercent !== null && (memory.freePercent !== null || disk.freeGb !== null) ? <span className="text-muted-foreground/60">·</span> : null}
       {memory.freePercent === null ? null : (
         <span className={LEVEL_STYLE[memoryLevel(memory.freePercent)]} data-testid="machine-memory">
           Memory {memory.freePercent}% free{swap}
@@ -996,12 +1004,14 @@ function ReplyAttachments({
   uploading,
   rpc,
   onRemove,
+  inDiscussion = false,
 }: {
   projectId: string;
   attachments: Attachment[];
   uploading: number;
   rpc: Rpc;
-  onRemove: (file: Attachment) => void;
+  onRemove?: (file: Attachment) => void;
+  inDiscussion?: boolean;
 }) {
   const sdk = useSdk();
   const navigate = useBbNavigate();
@@ -1042,7 +1052,7 @@ function ReplyAttachments({
       ({ hostId, hostPath }) => {
         const shown =
           hostId !== null && hostPath !== null
-            ? navigate.experimental_openFilePreview({ target: { kind: "host", hostId, path: hostPath }, location: null, opener: IMAGE_VIEWER_ID })
+            ? navigate.experimental_openFilePreview({ target: { kind: "host", hostId, path: hostPath }, location: null, ...(isImage(file) ? { opener: IMAGE_VIEWER_ID } : {}) })
             : false;
         if (!shown) fallback();
       },
@@ -1059,7 +1069,7 @@ function ReplyAttachments({
               <button
                 type="button"
                 onClick={() => open(file)}
-                aria-label={`Open image ${index + 1} beside the inbox`}
+                aria-label={`Open image ${index + 1}${inDiscussion ? "" : " beside the inbox"}`}
                 className="flex items-center gap-1.5 rounded-sm hover:opacity-80"
                 data-testid="inbox-attachment-open"
               >
@@ -1070,18 +1080,42 @@ function ReplyAttachments({
                 )}
                 <span className="tabular-nums">{index + 1}</span>
               </button>
+            ) : inDiscussion ? (
+              <button type="button" className="flex items-center gap-2 px-1 hover:underline" onClick={() => open(file)}>
+                <span className="tabular-nums">{index + 1}</span><span className="max-w-48 truncate">{file.name}</span>
+              </button>
             ) : (
               <span className="max-w-48 truncate px-1">{file.name}</span>
             )}
-            <button type="button" aria-label={`Remove ${isImage(file) ? `image ${index + 1}` : file.name}`} className="text-muted-foreground hover:text-foreground" onClick={() => onRemove(file)}>
+            {onRemove?<button type="button" aria-label={`Remove ${isImage(file) ? `image ${index + 1}` : file.name}`} className="text-muted-foreground hover:text-foreground" onClick={() => onRemove(file)}>
               ×
-            </button>
+            </button>:null}
           </li>
         );
       })}
       {uploading === 0 ? null : <li className="px-2 py-1 text-muted-foreground">Uploading…</li>}
     </ul>
   );
+}
+
+function InboxDiscussionLink({ entryId, rpc }: { entryId: string; rpc: Rpc }) {
+  const navigate = useBbNavigate();
+  const [link, setLink] = useState<{ projectId: string; topicId: string } | null>(null);
+  const refresh = useCallback(() => { void rpc.call("inboxDiscussion", { entryId }).then(setLink, () => setLink(null)); }, [rpc, entryId]);
+  useEffect(refresh, [refresh]);
+  useRealtime("factory-conversations-changed", refresh);
+  const [error, setError] = useState<string | null>(null);
+  const [opening, setOpening] = useState(false);
+  const open = async () => {
+    setOpening(true);
+    setError(null);
+    try {
+      const target = link ?? await rpc.call("openInboxFollowup", { entryId });
+      navigate.toPluginPanel("factory-conversations", { subPath: `discussion/${target.topicId}/${target.projectId}` });
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setOpening(false); }
+  };
+  return <><Button size="sm" variant="outline" disabled={opening} onClick={() => void open()}>{link ? "Open discussion ↗" : "Ask a follow-up ↗"}</Button>{error?<p role="alert" className="text-sm text-destructive">{error}</p>:null}</>;
 }
 
 function InboxCard({ entry, rpc, run, hostId }: { entry: InboxEntry; rpc: Rpc; run: (work: Promise<unknown>) => void; hostId: string | null }) {
@@ -1132,7 +1166,7 @@ function InboxCard({ entry, rpc, run, hostId }: { entry: InboxEntry; rpc: Rpc; r
     // Their words go from the thread's own composer, so they show as their. If
     // that fails, the factory sends them, so an answer is never lost.
     const delivered = rpc
-      .call("answerRoute", { entryId: entry.id })
+      .call("answerRoute", { entryId: entry.id, answer: text, attachments })
       .then((route) => sendAsFounder(route.threadId, text.trim() === "" ? "See the attached." : text, attachments, { provider: route.provider, id: route.mentionId, label: "Inbox answer" }))
       .then(
         () => true,
@@ -1176,6 +1210,7 @@ function InboxCard({ entry, rpc, run, hostId }: { entry: InboxEntry; rpc: Rpc; r
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4" data-testid="inbox-entry">
       {entry.kind === "check" ? null : <p className="text-sm font-semibold leading-snug">{entry.question}</p>}
       <CheckScreenshots entry={entry} rpc={rpc} />
+      <InboxDiscussionLink entryId={entry.id} rpc={rpc} />
       {entry.context === "" ? null : <InboxMarkdown content={entry.context} hostId={hostId} />}
       {entry.options.length === 0 ? null : (
         <div className="flex flex-col items-stretch gap-1.5 sm:items-start">
@@ -1772,13 +1807,15 @@ function ChangeNotePanel({ item, onClose, anchor }: { item: Item; onClose: () =>
   );
 }
 
-function Swimlanes({ state, rpc, run, onOpenTicket }: { state: FactoryState; rpc: Rpc; run: (work: Promise<unknown>) => void; onOpenTicket?: (key: string) => void }) {
+function Swimlanes({ state, rpc, run, onOpenTicket, projects }: { projects?: ReadonlyMap<string, string>; state: FactoryState; rpc: Rpc; run: (work: Promise<unknown>) => void; onOpenTicket?: (key: string) => void }) {
   const open = state.items.filter((item) => item.status !== "done" && item.status !== "archived" && item.status !== "cancelled");
   // Merged, with a workspace the founder has not archived yet.
   const finished = state.items.filter((item) => item.status === "done");
-  const lanes = [...new Set([...open, ...finished].map((item) => item.lane))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const group = (item: Item) => projects === undefined ? item.lane : projects.get(item.key) ?? "Other work";
+  const lanes = [...new Set([...open, ...finished].map(group))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   // Only waiting tickets move, and only among the waiting tickets of their lane.
   const moves = (item: Item) => {
+    if (projects !== undefined) return { canMoveUp: false, canMoveDown: false, draggable: false };
     const queue = open.filter((other) => other.lane === item.lane && other.status === "queued" && !other.parked);
     const index = queue.findIndex((other) => other.id === item.id);
     if (item.parked || index === -1) return { canMoveUp: false, canMoveDown: false, draggable: false };
@@ -1787,10 +1824,10 @@ function Swimlanes({ state, rpc, run, onOpenTicket }: { state: FactoryState; rpc
   const [noteFor, setNoteFor] = useState<string | null>(null);
   const noteItem = noteFor === null ? undefined : state.items.find((item) => item.id === noteFor);
   const card = (item: Item) => <Ticket key={item.id} item={item} config={state.config} rpc={rpc} run={run} onShowNote={(shown) => setNoteFor(shown.id)} onOpenTicket={onOpenTicket} {...moves(item)} />;
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   if (lanes.length === 0) {
     return <Empty>Nothing on the board yet. Lanes fill from the schedule.</Empty>;
   }
-  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const notePanel = noteItem?.changeNote == null ? null : <ChangeNotePanel item={noteItem} onClose={() => setNoteFor(null)} anchor={anchor} />;
   return (
     <>
@@ -1801,9 +1838,9 @@ function Swimlanes({ state, rpc, run, onOpenTicket }: { state: FactoryState; rpc
         {lanes.map((lane) => (
           <div key={lane} className="space-y-2 rounded-lg border border-border p-3" data-testid="lane-card">
             <div className="text-sm font-medium">{lane}</div>
-            {open.filter((item) => item.lane === lane).map(card)}
-            {finished.some((item) => item.lane === lane) ? <div className="pt-1 text-xs font-medium text-muted-foreground">Done</div> : null}
-            {finished.filter((item) => item.lane === lane).map(card)}
+            {open.filter((item) => group(item) === lane).map(card)}
+            {finished.some((item) => group(item) === lane) ? <div className="pt-1 text-xs font-medium text-muted-foreground">Done</div> : null}
+            {finished.filter((item) => group(item) === lane).map(card)}
           </div>
         ))}
       </div>
@@ -1811,7 +1848,7 @@ function Swimlanes({ state, rpc, run, onOpenTicket }: { state: FactoryState; rpc
         <table className="w-full min-w-[760px] table-fixed border-collapse text-left align-top">
           <thead className="bg-secondary/40 text-xs text-muted-foreground">
             <tr>
-              <th className="w-24 px-3 py-2 font-medium">Track</th>
+              <th className="w-24 px-3 py-2 font-medium">{projects === undefined ? "Track" : "Area"}</th>
               <th className="px-3 py-2 font-medium">Next up</th>
               <th className="px-3 py-2 font-medium">In Progress</th>
               <th className="px-3 py-2 font-medium">Done</th>
@@ -1819,7 +1856,7 @@ function Swimlanes({ state, rpc, run, onOpenTicket }: { state: FactoryState; rpc
           </thead>
           <tbody>
             {lanes.map((lane) => {
-              const inLane = open.filter((item) => item.lane === lane);
+              const inLane = open.filter((item) => group(item) === lane);
               // "In Progress" is every ticket in flight in the lane: lanes keep moving past a
               // ticket waiting on their phone check, so several can be.
               const inFlight = inLane.filter((item) => item.status !== "queued");
@@ -1828,7 +1865,7 @@ function Swimlanes({ state, rpc, run, onOpenTicket }: { state: FactoryState; rpc
                   <td className="px-3 py-3 text-sm font-medium">{lane}</td>
                   <td className="space-y-2 px-3 py-3">{inLane.filter((item) => item.status === "queued").map(card)}</td>
                   <td className="space-y-2 px-3 py-3" data-testid="in-progress-column">{inFlight.map(card)}</td>
-                  <td className="space-y-2 px-3 py-3" data-testid="done-column">{finished.filter((item) => item.lane === lane).map(card)}</td>
+                  <td className="space-y-2 px-3 py-3" data-testid="done-column">{finished.filter((item) => group(item) === lane).map(card)}</td>
                 </tr>
               );
             })}
@@ -2252,6 +2289,13 @@ function usePanelWidth() {
   return { width, handle };
 }
 
+function ConversationsPage({ subPath }: PluginNavPanelProps) {
+  const { rpc, state } = useFactory();
+  const [page, , linkedProject] = subPath.replace(/^\/+/, "").split("/");
+  const projectId = page === "discussion" && state?.projects.some((project) => project.id === linkedProject) ? linkedProject : state?.projectId;
+  return projectId ? <ConversationPage key={projectId} projectId={projectId} subPath={subPath} previewFiles={(attachments, uploading, onRemove) => <ReplyAttachments projectId={projectId} attachments={attachments} uploading={uploading} rpc={rpc} onRemove={onRemove} inDiscussion />} /> : null;
+}
+
 function InboxPage() {
   const { rpc, state, error, run } = useFactory();
   const panel = usePanelWidth();
@@ -2344,6 +2388,7 @@ function InboxPage() {
           className="relative flex h-full min-h-0 w-full flex-col border-l border-border bg-background lg:w-[var(--panel-width)] lg:shrink-0"
           style={{ "--panel-width": `${panel.width}px` } as CSSProperties}
           data-testid="inbox-panel"
+          onPointerDownCapture={keepComposerFocus}
         >
           {panel.handle}
           <div className="flex items-start gap-3 border-b border-border px-5 py-4">
@@ -2377,12 +2422,23 @@ function SwimlanesPage() {
   const { rpc, state, error, run, selectProject } = useFactory();
   const navigate = useBbNavigate();
   const tickets = useTicketPanel(rpc, state?.projectId ?? null, (threadId) => openThreadOrAgent(navigate, threadId));
+  const all = useTickets(rpc, state?.projectId ?? null, true);
+  const [queue, setQueue] = useState(false);
+  const areas = new Map((all.data?.tickets ?? []).flatMap((ticket) => ticket.project?.trim() ? [[ticket.key, ticket.project.trim()] as const] : []));
+  const canGroup = state?.items.some((item) => item.status !== "archived" && item.status !== "cancelled" && areas.has(item.key)) ?? false;
   if (state === null) return <Loading error={error} />;
   const ticketsKept = state.config.ticketsPath !== "";
   return (
     <Page title="Board" width="max-w-6xl" error={error} aside={<ProjectPicker state={state} selectProject={selectProject} />}>
       {tickets.panel}
-      {state.projectId === null ? <Empty>Add a project to bb to start a factory.</Empty> : <Swimlanes state={state} rpc={rpc} run={run} onOpenTicket={ticketsKept ? tickets.open : undefined} />}
+      {canGroup ? <label className="flex items-center gap-2 text-sm text-muted-foreground">
+        Group by
+        <select className="rounded-md border border-border bg-background px-2 py-1 text-foreground" value={queue ? "queue" : "area"} onChange={(event) => setQueue(event.target.value === "queue")}>
+          <option value="area">Product area</option>
+          <option value="queue">Scheduling lane</option>
+        </select>
+      </label> : null}
+      {state.projectId === null ? <Empty>Add a project to bb to start a factory.</Empty> : <Swimlanes projects={canGroup && !queue ? areas : undefined} state={state} rpc={rpc} run={run} onOpenTicket={ticketsKept ? tickets.open : undefined} />}
     </Page>
   );
 }
@@ -2894,11 +2950,30 @@ function AgentSwitcher({ agents, current }: { agents: ReturnType<typeof useAgent
 
 function useAgentsBadge() {
   const { agents } = useAgents();
-  const unread = agents.filter((agent) => agent.thread?.isUnread === true).length;
-  if (unread > 0) return { count: unread, label: `${unread} agent${unread === 1 ? "" : "s"} with unread messages` };
   // A green dot while an agent works; WORKING_DOT_CSS colours it.
   const working = agents.filter((agent) => agent.thread?.status === "active").length;
   return working === 0 ? null : { label: `${working} agent${working === 1 ? "" : "s"} working` };
+}
+
+function useConversationsBadge() {
+  const { rpc, state } = useFactory();
+  const projectId = state?.projectId;
+  const [badge, setBadge] = useState<{ projectId: string; count: number } | null>(null);
+  const request = useRef(0);
+  const refresh = useCallback(() => {
+    const generation = ++request.current;
+    if (!projectId) return;
+    void rpc.call("conversations", { projectId }).then(({ topics }) => {
+      if (generation === request.current) setBadge({ projectId, count: topics.filter((topic) => topic.unread).length });
+    }).catch(() => { /* Keep the last successful count for this project. */ });
+  }, [rpc, projectId]);
+  useEffect(() => {
+    refresh();
+    return () => { request.current++; };
+  }, [refresh]);
+  useRealtime("factory-conversations-changed", refresh);
+  if (!badge || badge.projectId !== projectId || badge.count === 0) return null;
+  return { count: badge.count, label: `${badge.count} unread discussion${badge.count === 1 ? "" : "s"}` };
 }
 
 function useSwimlanesBadge() {
@@ -3118,6 +3193,7 @@ export default definePluginApp((app) => {
     },
   });
   app.slots.navPanel({ id: "factory", title: "Inbox", icon: "Mail", path: "factory", component: InboxPage, experimental_useBadge: useInboxBadge });
+  app.slots.navPanel({ id: "factory-conversations", title: "Conversations", icon: "MessageSquare", path: "factory-conversations", component: ConversationsPage, experimental_useBadge: useConversationsBadge });
   app.slots.navPanel({ id: "factory-lanes", title: "Board", icon: "Workflow", path: "factory-lanes", component: SwimlanesPage, experimental_useBadge: useSwimlanesBadge });
   app.slots.navPanel({ id: "factory-backlog", title: "Backlog", icon: "ListTodo", path: "factory-backlog", component: BacklogPage });
   app.slots.navPanel({ id: "factory-done", title: "Done", icon: "CircleCheck", path: "factory-done", component: DonePage });

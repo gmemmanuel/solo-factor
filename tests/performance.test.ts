@@ -5,7 +5,7 @@ import { gzipSync } from "node:zlib";
 import { execFileSync } from "node:child_process";
 import { renameSync, rmSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { buildPerformance, keyOfBranch, parseFixes, parseQaSpend, periodStart, periodsUpTo, usageScanSchema, type UsageScan } from "../src/factory/performance.js";
+import { activityFor, buildPerformance, keyOfBranch, parseFixes, parseQaDetails, parseQaSpend, periodStart, periodsUpTo, usageScanSchema, type UsageScan } from "../src/factory/performance.js";
 
 const total = (scan: UsageScan) => scan.sessions.flatMap((session) => Object.values(session.days)).flat().reduce((sum, value) => sum + value, 0);
 
@@ -76,7 +76,7 @@ describe("the Performance page's data", () => {
       scan: { version: 1, failed: [], sessions },
       projectFolder: "acme-app",
       keyPrefix: "APP",
-      agentSessions: new Set(["s-architect"]),
+      agentSessions: new Map([["s-architect", "architect"]]),
       ticketOfThread: new Map([["thr_abc", "APP-1"]]),
       tickets: [
         { key: "APP-1", title: "One", type: "bug", status: "done", closed: "2026-12-11", pr: 5 },
@@ -105,6 +105,31 @@ describe("the Performance page's data", () => {
     ]);
     expect(result.merged.map(({ key, tokens }) => [key, tokens])).toEqual([["APP-2", 7], ["APP-1", 110]]);
     expect(result.since).toEqual([{ provider: "codex", day: "2026-08-01" }]);
+  });
+
+  it("joins usage on work day, groups standing agents, and ranks the selected period", () => {
+    const output = [
+      "2026-12-10\t5\t2", "qa-details-v1",
+      'qa-detail\t{"day":"2026-12-10","key":"APP-1","threadId":null,"credits":2,"paid":1}',
+      'qa-detail\t{"day":"2026-12-11","key":null,"threadId":"thr_agent","credits":3,"paid":1}',
+      'qa-detail\t{"day":"2026-12-11","key":null,"threadId":"thr_ticket","credits":4,"paid":2}',
+    ].join("\n");
+    const page = build([
+      session({ branch: "app-1-fix" }, 100),
+      session({ branch: "app-1-fix" }, 200, "2026-12-11"),
+      session({ session: "s-architect" }, 30, "2026-12-11"),
+    ], {
+      qa: parseQaSpend(output), qaDetails: parseQaDetails(output),
+      ticketOfThread: new Map([["thr_ticket", "APP-4"]]),
+      agentOfThread: new Map([["thr_agent", "architect"]]),
+      agentLabels: new Map([["architect", "Architect"]]),
+    });
+    expect(activityFor(page, "2026-12-10", "day", "qa").map(({ key, tokens, credits }) => [key, tokens, credits])).toEqual([["APP-1", 100, 2]]);
+    expect(activityFor(page, "2026-12-07", "week", "qa").map(({ title, tokens, credits, paid }) => [title, tokens, credits, paid])).toEqual([
+      ["Still open", null, 4, 2], ["Architect", 30, 3, 1], ["One", 300, 2, 1],
+    ]);
+    expect(activityFor(page, "2026-12-01", "month", "tokens").map(({ key }) => key)).toEqual(["APP-1", "architect", "APP-4"]);
+    expect(parseQaDetails("2026-12-10\t5\t2")).toBeNull();
   });
 
   it("shows a merged ticket with no logs as unknown, never as zero", () => {

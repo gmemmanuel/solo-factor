@@ -64,6 +64,7 @@ When something is tempting to hardcode, ask which layer it belongs to. It is alm
 npm install
 npm run verify                  # typecheck + engine tests + script tests + build
 node scripts/live-check.mjs     # real bb, fake model, scratch project; add --keep to look at it
+LIVE_CONVERSATIONS_ONLY=1 node scripts/live-check.mjs   # the Conversations page, a separate pass
 bb plugin install .             # install into your bb (needs bb 0.49+)
 bb plugin dev                   # rebuild and reload on save
 ```

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-solo-factor",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "A software factory for a solo founder, on bb: swimlanes, a staged pipeline of independent agents with a model per role, one inbox for decisions, standing agents, and editable process skills.",
   "type": "module",
   "license": "MIT",
@@ -32,6 +32,8 @@
     "@milkdown/kit": "^7.23.1",
     "@radix-ui/react-checkbox": "^1.4.1",
     "@radix-ui/react-slot": "^1.5.0",
+    "gemoji": "^8.1.0",
+    "mdast-util-from-markdown": "^2.1.0",
     "zod": "^4.6.5"
   },
   "devDependencies": {

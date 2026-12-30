@@ -6,13 +6,50 @@
  */
 import { execFile } from "node:child_process";
 import { statfs } from "node:fs/promises";
-import { totalmem } from "node:os";
+import { cpus, totalmem } from "node:os";
 
+type CpuTicks = { total: number; idle: number };
+type CpuProcess = { name: string; percent: number };
 export interface MachineReading {
+  cpu: { busyPercent: number | null; processes: CpuProcess[] };
   memory: { freePercent: number | null; totalGb: number; swapUsedGb: number | null; swapTotalGb: number | null };
   disk: { freeGb: number | null; totalGb: number | null };
   /** Resident memory of the processes working in each checkout, in GB. */
   checkouts: Record<string, number>;
+}
+
+export function cpuBusyPercent(previous: CpuTicks, current: CpuTicks): number | null {
+  const elapsed = current.total - previous.total;
+  const idle = current.idle - previous.idle;
+  return elapsed <= 0 || idle < 0 || idle > elapsed ? null : Math.round(100 * (elapsed - idle) / elapsed);
+}
+
+function cpuTicks(): CpuTicks {
+  return cpus().reduce(({ idle, total }, { times }) => ({
+    idle: idle + times.idle,
+    total: total + times.user + times.nice + times.sys + times.idle + times.irq,
+  }), { idle: 0, total: 0 });
+}
+
+let previousCpu: { at: number; ticks: CpuTicks; busyPercent: number | null } | undefined;
+function readCpuBusy(): number | null {
+  const at = Date.now();
+  if (previousCpu && at - previousCpu.at < 8_000) return previousCpu.busyPercent;
+  const ticks = cpuTicks();
+  const busyPercent = previousCpu && at - previousCpu.at <= 60_000 ? cpuBusyPercent(previousCpu.ticks, ticks) : null;
+  previousCpu = { at, ticks, busyPercent };
+  return busyPercent;
+}
+
+/** ps reports per-process CPU as a percentage of one logical core. */
+export function busiestProcesses(text: string): CpuProcess[] {
+  return text.split("\n").flatMap((line) => {
+    const match = /^\s*\d+\s+\d+\s+([\d.]+)\s+(\S.*)$/.exec(line);
+    if (!match) return [];
+    const percent = Number(match[1]);
+    const name = match[2]!.split("/").at(-1)!.slice(0, 80);
+    return name && Number.isFinite(percent) && percent >= 1 ? [{ name, percent }] : [];
+  }).sort((left, right) => right.percent - left.percent).slice(0, 3);
 }
 
 const GB = 1024 ** 3;
@@ -68,17 +105,19 @@ function run(file: string, args: string[]): Promise<string> {
 }
 
 export async function readMachine(checkouts: string[]): Promise<MachineReading> {
-  const [pressure, swap, disk, cwds, rss] = await Promise.all([
+  const busyPercent = readCpuBusy();
+  const [pressure, swap, disk, cwds, processes] = await Promise.all([
     run("/usr/bin/memory_pressure", ["-Q"]),
     run("/usr/sbin/sysctl", ["-n", "vm.swapusage"]),
     // The data volume holds everything that grows; "/" is the sealed system volume.
     statfs("/System/Volumes/Data").catch(() => statfs("/")).catch(() => null),
     checkouts.length === 0 ? Promise.resolve("") : run("/usr/sbin/lsof", ["-n", "-d", "cwd", "-Fpn"]),
-    checkouts.length === 0 ? Promise.resolve("") : run("/bin/ps", ["-axo", "pid=,rss="]),
+    run("/bin/ps", ["-axo", "pid=,rss=,pcpu=,comm="]),
   ]);
   const free = /free percentage:\s*(\d+)%/.exec(pressure);
   const swapUse = parseSwap(swap);
   return {
+    cpu: { busyPercent, processes: busiestProcesses(processes) },
     memory: {
       freePercent: free === null ? null : Number(free[1]),
       totalGb: totalmem() / GB,
@@ -86,7 +125,7 @@ export async function readMachine(checkouts: string[]): Promise<MachineReading> 
       swapTotalGb: swapUse?.totalGb ?? null,
     },
     disk: disk === null ? { freeGb: null, totalGb: null } : { freeGb: (disk.bavail * disk.bsize) / GB, totalGb: (disk.blocks * disk.bsize) / GB },
-    checkouts: memoryByCheckout(checkouts, parseCwds(cwds), parseRss(rss)),
+    checkouts: memoryByCheckout(checkouts, parseCwds(cwds), parseRss(processes)),
   };
 }
 

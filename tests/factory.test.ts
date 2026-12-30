@@ -48,7 +48,7 @@ const NOTE = { before: "Users saw the old greeting.", after: "They see the new o
 
 function setup() {
   const spawned: Spawned[] = [];
-  const sent: { threadId: string; text: string; senderThreadId?: string; attachments?: unknown[] }[] = [];
+  const sent: { threadId: string; text: string; senderThreadId?: string; mode?: string; attachments?: unknown[] }[] = [];
   const retried: string[] = [];
   const quotaRetries: { threadId: string; turnRequestId?: string; sendAt?: number; reason: string }[] = [];
   const stopped: string[] = [];
@@ -160,9 +160,9 @@ function setup() {
               : [];
           },
         },
-        send: async (args: { threadId: string; input: { text: string }[]; senderThreadId?: string; sendAt?: number; permissionMode?: string }) => {
+        send: async (args: { threadId: string; input: { text: string }[]; senderThreadId?: string; sendAt?: number; permissionMode?: string; mode?: string }) => {
           lastTurn.set(args.threadId, "agent");
-          sent.push({ threadId: args.threadId, text: args.input[0]!.text, senderThreadId: args.senderThreadId, ...(args.sendAt === undefined ? {} : { sendAt: args.sendAt }), ...(args.permissionMode === undefined ? {} : { permissionMode: args.permissionMode }), ...(args.input.length > 1 ? { attachments: args.input.slice(1) } : {}) });
+          sent.push({ threadId: args.threadId, text: args.input[0]!.text, senderThreadId: args.senderThreadId, ...(args.input[0]!.text.startsWith("The founder addressed you") ? { mode: args.mode } : {}), ...(args.sendAt === undefined ? {} : { sendAt: args.sendAt }), ...(args.permissionMode === undefined ? {} : { permissionMode: args.permissionMode }), ...(args.input.length > 1 ? { attachments: args.input.slice(1) } : {}) });
           return { ok: true, delivery: "sent" };
         },
         retry: async (args: (typeof quotaRetries)[number]) => {
@@ -1576,8 +1576,8 @@ describe("standing agents and messaging", () => {
       config: { ...config, roles, agents: { ...agents, architect: { ...agents.architect!, memoryPath: "/vault/Factory agents/Orchestrator memory.md" } } },
     });
     const upgraded = (await t.state()).config;
-    expect(upgraded.agents.cleaner).toMatchObject({ label: "Cleaner", role: "cleaner", skill: "factory-cleaner", memoryPath: "/vault/Factory agents/Cleaner memory.md" });
-    expect(upgraded.roles.cleaner).toMatchObject({ label: "Cleaner" });
+    expect(upgraded.agents.cleaner).toMatchObject({ label: "Compute Wizard", role: "cleaner", skill: "factory-cleaner", memoryPath: "/vault/Factory agents/Cleaner memory.md" });
+    expect(upgraded.roles.cleaner).toMatchObject({ label: "Compute Wizard" });
 
     expect(upgraded.agents.integrator).toMatchObject({ label: "Integrator", role: "integrator", skill: "factory-integrator", memoryPath: "/vault/Factory agents/Integrator memory.md" });
     const started = await t.harness.behavior.runCli(["prompt", "cleaner", "Computer", "cleanup."], { projectId: PROJECT });
@@ -1662,7 +1662,7 @@ describe("standing agents and messaging", () => {
     expect(names(outsider?.tools)).toEqual([]);
 
     const worker = await configure({ binding: { kind: "stage", itemId: "itm_1", stage: "build" } });
-    expect(names(worker?.tools)).toEqual(["factory_stage_done", "factory_ask_founder", "factory_ask_owner", "factory_check_images", "factory_assess", "factory_background", "factory_wait", "factory_ticket_note", "factory_follow_up", "factory_message"]);
+    expect(names(worker?.tools)).toEqual(["factory_stage_done", "factory_ask_founder", "factory_ask_owner", "factory_check_images", "factory_assess", "factory_background", "factory_wait", "factory_ticket_note", "factory_follow_up", "factory_reply_to_discussion", "factory_message"]);
     expect(JSON.stringify(worker?.skills)).toContain("factory-issue-owner");
 
     const architect = await configure({ binding: { kind: "agent", agentId: "architect", projectId: PROJECT } });
@@ -2127,7 +2127,22 @@ describe("the founder tries a visible change before it ships", () => {
     expect(t.spawned.at(-1)!.prompt).not.toContain("from scratch");
     // Their approval stands: the merge review goes straight back to ship.
     await t.tool("factory_stage_done", t.spawned.at(-1)!.id, { outcome: "complete", change_note: NOTE, summary: "Merge audited." });
-    expect(t.spawned.at(-1)!.title).toBe("Ship");
+    const currentShip = t.spawned.at(-1)!;
+    expect(currentShip.title).toBe("Ship");
+    expect(t.sent.filter(({ threadId, text }) => threadId === "th_4" && text.includes("has been retired")))
+      .toEqual([expect.objectContaining({ text: expect.stringContaining(`@thread:${currentShip.id}`) })]);
+
+    await t.tool("factory_wait", currentShip.id, { reason: "the current deploy", expected_minutes: 1 });
+    await t.emit("thread.idle", currentShip.id, { lastAssistantText: "Waiting." });
+    const waitClock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60 * 60_000);
+    try {
+      const before = t.sent.length;
+      await t.harness.behavior.runCli(["check-waits"], { projectId: PROJECT });
+      const nudges = t.sent.slice(before).filter(({ text }) => text.includes("Check on it now"));
+      expect(nudges.map(({ threadId }) => threadId)).toEqual([currentShip.id]);
+    } finally {
+      waitClock.mockRestore();
+    }
   });
 
   it("returns a stopped ship to the builder's existing thread, keeps their approval, and reviews the rework (APP-986)", async () => {
@@ -4148,6 +4163,15 @@ describe("a restart with tickets in flight", () => {
     // Nested waits count once; a wait still open counts up to now.
     expect(queueTime("queued 1000 turn\nqueued 2000 memory\nadmitted 5000\nqueued 9000 ci\n", 10_000)).toEqual({ totalMs: 5000, currentMs: 1000, reason: "ci" });
     expect(queueTime("", 10_000)).toEqual({ totalMs: 0, currentMs: 0, reason: null });
+    // A waiter that died in line is not still waiting.
+    const only = (...pids: number[]) => (pid: number) => pids.includes(pid);
+    const cutOff = "queued 1000 turn [pid 11]\n";
+    expect(queueTime(cutOff, 10_000, only(11))).toEqual({ totalMs: 9000, currentMs: 9000, reason: "turn" });
+    expect(queueTime(cutOff, 10_000, only())).toEqual({ totalMs: 0, currentMs: 0, reason: null });
+    // Its retry queues and is let through: the first wait ends where the retry began.
+    expect(queueTime(`${cutOff}queued 4000 turn [pid 12]\nadmitted 6000 [pid 12]\n`, 10_000, only(12))).toEqual({ totalMs: 5000, currentMs: 0, reason: null });
+    // Another process being let through does not end a live one's wait; overlap counts once.
+    expect(queueTime("queued 1000 turn [pid 11]\nqueued 2000 ci [pid 12]\nadmitted 3000 [pid 12]\n", 10_000, only(11, 12))).toEqual({ totalMs: 9000, currentMs: 9000, reason: "turn" });
   });
 
   it("tells the Mechanic each new line the project's watch command prints, once, and the Architect only without a Mechanic", async () => {
@@ -4554,4 +4578,206 @@ describe("telling the Architect the factory has room", () => {
     // At the running limit (the founder lowered it for memory) nothing more can start: no note.
     expect(capacityNudge({ ...base, running: 4, cap: 4, lowSince: null })).toBeNull();
   });
+});
+
+describe("founder conversations", () => {
+  it("persists channel order per project and appends new channels", async () => {
+    const channelIds = async (projectId = PROJECT) =>
+      (await t.rpc<{ channels: { id: string }[] }>("conversations", { projectId })).channels.map(({ id }) => id);
+    const original = await channelIds();
+    expect(await t.rpc("moveChannel", { projectId: PROJECT, channelId: original[0], direction: "up" })).toBe(false);
+    expect(await t.rpc("moveChannel", { projectId: PROJECT, channelId: original[1], direction: "up" })).toBe(true);
+    expect(await channelIds()).toEqual([original[1], original[0], ...original.slice(2)]);
+    expect(await channelIds("another-project")).toEqual(original);
+    const created = await t.rpc<{ id: string }>("createChannel", { projectId: PROJECT, name: "AAA new channel" });
+    expect((await channelIds()).at(-1)).toBe(created.id);
+    await expect(t.rpc("moveChannel", { projectId: "another-project", channelId: created.id, direction: "up" })).rejects.toThrow("Channel not found");
+    expect(await t.rpc("moveChannel", { projectId: PROJECT, channelId: original[1], direction: "down" })).toBe(true);
+    expect(await channelIds()).toEqual([...original, created.id]);
+  });
+
+  it("moves a channel to a drop target or the end without changing another project's order", async () => {
+    const channelIds = async (projectId = PROJECT) =>
+      (await t.rpc<{ channels: { id: string }[] }>("conversations", { projectId })).channels.map(({ id }) => id);
+    const original = await channelIds();
+    const created = await t.rpc<{ id: string }>("createChannel", { projectId: PROJECT, name: "Drag test" });
+    const drop = (channelId: string, beforeId: string | null) =>
+      t.rpc("moveChannelBefore", { projectId: PROJECT, channelId, beforeId });
+
+    expect(await drop(created.id, original[0])).toBe(true);
+    expect(await channelIds()).toEqual([created.id, ...original]);
+    expect(await drop(created.id, original[0])).toBe(false);
+    expect(await drop(created.id, created.id)).toBe(false);
+    await expect(drop(created.id, "missing")).rejects.toThrow();
+    expect(await channelIds()).toEqual([created.id, ...original]);
+    expect(await drop(created.id, null)).toBe(true);
+    expect(await channelIds()).toEqual([...original, created.id]);
+    expect(await channelIds("another-project")).toEqual(original);
+  });
+
+  it("keeps threaded replies and unread state, sorts by activity, and preserves renamed titles", async () => {
+    const projectId = PROJECT;
+    const initial = await t.rpc<{ channels: { id: string }[]; agents: { id:string }[] }>("conversations", { projectId });
+    expect(initial.channels.map(({ id }) => id)).toContain("improving-the-factory");
+    expect(initial.agents.map(({ id }) => id)).toContain("adviser");
+    expect(initial.agents.map(({ id }) => id)).not.toContain("deployer");
+    expect(initial.agents.map(({ id }) => id)).not.toContain("integrator");
+    expect((await t.state()).agents.map(agent => agent.agentId)).toEqual(expect.arrayContaining(["deployer", "integrator"]));
+    const { id: channelId } = await t.rpc<{ id: string }>("createChannel", { projectId, name: "Quality" });
+    const send = (text: string, agents: string[], topicId: string | null = null) =>
+      t.rpc<{ topicId: string }>("sendDiscussion", { projectId, channelId, topicId, text, agents });
+    await expect(send("Stale recipient selection", ["architect", "deployer"])).rejects.toThrow("recipient");
+    expect(t.sent).toHaveLength(0);
+    const first = await send("How much does waiting affect QA?", ["architect", "adviser"]);
+    const second = await send("A separate observation.", []);
+    const detail = () => t.rpc<{ title: string | null; unread: boolean; posts: { id: string; author: string; text: string }[]; deliveries: {id: string; agent: string; status: string}[] }>("discussion", { projectId, ...first });
+    const pending = await detail();
+    expect(pending.title).toBeNull();
+    expect(pending.deliveries).toHaveLength(2);
+    expect(t.sent.filter(({ text }) => text.includes("How much does waiting affect QA?"))).toHaveLength(2);
+    const architect = t.spawned.find(({ title }) => title === "Architect")!.id;
+    const adviser = t.spawned.find(({ title }) => title === "Adviser")!.id;
+    const deliveryId = pending.deliveries[0]!.id;
+    await t.tool("factory_ask_founder", architect, { kind: "todo", question: "Open this in your Inbox.", discussionDeliveryId: deliveryId });
+    expect(await detail()).toMatchObject({ unread: false, posts: [{author: "You"}, {text: "Inbox · Open this in your Inbox."}] });
+    await expect(t.tool("factory_reply_to_discussion", adviser, { deliveryId, text: "Crossed wires" })).rejects.toThrow("does not match");
+    await t.tool("factory_reply_to_discussion", architect, { deliveryId, title: "QA wait time", text: "I can measure it." });
+    const reply = await detail();
+    expect(reply).toMatchObject({ title: "QA wait time", unread: true });
+    expect((await t.rpc<{topics: {id: string}[]}>("conversations", { projectId })).topics.map(({ id })=>id)).toEqual([first.topicId, second.topicId]);
+    await t.rpc("markDiscussionRead", { projectId, ...first, postId: reply.posts.at(-1)!.id });
+    expect((await detail()).unread).toBe(false);
+    await t.rpc("renameDiscussion", { projectId, ...first, title: "QA wait and throughput" });
+    const replyFile = join(process.env.SOLO_FACTOR_ASSESS_DIR!, "discussion-reply.md");
+    writeFileSync(replyFile, "Compare similar tickets.");
+    const command = ["reply-to-discussion", pending.deliveries[1]!.id, "--file", replyFile, "--title", "Different idea"];
+    expect((await t.harness.behavior.runCli(command, {projectId,threadId:architect})).exitCode).toBe(1);
+    expect((await t.harness.behavior.runCli(command, {projectId,threadId:adviser})).stdout).toBe("Reply posted to the discussion.");
+    await t.tool("factory_reply_to_discussion", architect, { deliveryId, title: "Repeated title", text: "Duplicate" });
+    expect(await detail()).toMatchObject({ title: "QA wait and throughput", unread: true, posts: [{author: "You"}, {text: "Inbox · Open this in your Inbox."}, {author: "Architect"}, {author: "Adviser"}] });
+    await expect(t.rpc("discussion", { projectId: "another-project", ...first })).rejects.toThrow("Discussion not found");
+    await t.tool("factory_ask_founder", architect, { kind: "todo", question: "Try the test build.", discussionDeliveryId: deliveryId });
+    const ask = (await t.state()).inbox.find(entry=>entry.question==="Try the test build.")!;
+    expect(await t.rpc("inboxDiscussion", { entryId: ask.id })).toEqual({ projectId, ...first });
+    expect(await detail()).toMatchObject({ unread: true });
+    expect((await detail()).posts.at(-1)?.text).toBe("Inbox · Try the test build.");
+    await t.rpc("answer", { entryId: ask.id, answer: "I tried it and it works." });
+    expect((await detail()).posts.at(-1)?.text).toBe("I tried it and it works.");
+  });
+  it("remembers recipients, sends attachments, and steers unless Queue is chosen", async () => {
+    const projectId = PROJECT;
+    const channelId = "improving-the-factory";
+    const { topicId } = await t.rpc<{topicId:string}>("sendDiscussion", { projectId,channelId,topicId:null,text:"Start with the Architect",agents:["architect"] });
+    const file = { type:"localImage", path:"/attachments/image.png", name:"image.png", mimeType:"image/png",sizeBytes:8 };
+    await t.rpc("sendDiscussion", { projectId,channelId,topicId,text:"",attachments:[file] });
+    expect(t.sent.at(-1)).toMatchObject({ attachments: [file], mode: "steer-if-active" });
+    await t.rpc("sendDiscussion", { projectId, channelId, topicId, text: "When you finish this turn", attachments: [file], mode: "queue" });
+    expect(t.sent.at(-1)).toMatchObject({ attachments: [file], mode: "queue-if-active", text: expect.stringContaining("When you finish this turn") });
+    const detail = await t.rpc<{recipients:string[];posts:{attachments:unknown[]}[]}>("discussion", { projectId,topicId });
+    expect(detail.recipients).toEqual(["architect"]);
+    expect(detail.posts.at(-1)?.attachments).toEqual([file]);
+    const count = t.sent.length;
+    await t.rpc("sendDiscussion",{projectId,channelId,topicId,text:"Save this without dispatching",agents:[]});
+    await t.rpc("sendDiscussion",{projectId,channelId,topicId,text:"Keep that preference"});
+    expect(t.sent).toHaveLength(count);
+  });
+
+  it("opens one Inbox follow-up discussion and asks the source agent without closing the action", async () => {
+    const projectId = PROJECT;
+    await t.harness.behavior.runCli(["prompt","architect","Start"],{projectId});
+    const architect = t.spawned.find(({title})=>title==="Architect")!.id;
+    await t.tool("factory_ask_founder",architect,{kind:"todo",question:"Try the test build.",context:"An explanation from the Inbox."});
+    const entry = (await t.state()).inbox.find(entry=>entry.question==="Try the test build.")!;
+    const link = await t.rpc<{projectId:string;topicId:string}>("openInboxFollowup",{entryId:entry.id});
+    expect(await t.rpc("openInboxFollowup",{entryId:entry.id})).toEqual(link);
+    const detail = await t.rpc<{channelId:string;posts:{text:string}[]}>("discussion",link);
+    expect(detail).toMatchObject({channelId:"inbox-follow-ups",unread:false,posts:[{text:"Inbox · Try the test build."},{text:"An explanation from the Inbox."}]});
+    await t.rpc("sendDiscussion",{...link,channelId:detail.channelId,text:"Which screen should I try?"});
+    expect(t.sent.at(-1)).toMatchObject({threadId:architect,text:expect.stringContaining("Which screen should I try?")});
+    expect((await t.state()).inbox.some(item=>item.id===entry.id)).toBe(true);
+  });
+
+  it("sends follow-ups on older release asks to the Architect", async () => {
+    const projectId = PROJECT;
+    await t.harness.behavior.runCli(["prompt","deployer","Start"],{projectId});
+    const deployer = t.spawned.find(({title})=>title==="Deployer")!.id;
+    await t.tool("factory_ask_founder",deployer,{kind:"todo",question:"Confirm the release."});
+    const entry = (await t.state()).inbox.find(entry=>entry.question==="Confirm the release.")!;
+    const link = await t.rpc<{projectId:string;topicId:string}>("openInboxFollowup",{entryId:entry.id});
+    await t.rpc("sendDiscussion",{...link,channelId:"inbox-follow-ups",text:"Why is confirmation needed?"});
+    const architect = t.spawned.find(({title})=>title==="Architect")!.id;
+    expect(t.sent.at(-1)).toMatchObject({threadId:architect,text:expect.stringContaining("Why is confirmation needed?")});
+  });
+
+  it("mirrors an Inbox text answer once and routes its discussion reply and follow-up", async () => {
+    await t.harness.behavior.runCli(["prompt", "architect", "Start"], { projectId: PROJECT });
+    const architect = t.spawned.find(({ title }) => title === "Architect")!.id;
+    await t.tool("factory_ask_founder", architect, { kind: "todo", question: "Try the phone layout." });
+    const entry = (await t.state()).inbox[0]!;
+    await t.rpc("answerRoute", { entryId: entry.id, answer: "The composer fits." });
+    await t.rpc("answer", { entryId: entry.id, answer: "The composer fits.", delivered: true });
+    const link = await t.rpc<{ projectId: string; topicId: string }>("inboxDiscussion", { entryId: entry.id });
+    const details = () => t.rpc<{ unread: boolean; posts: { text: string }[] }>("discussion", link);
+    expect((await details()).unread).toBe(false);
+    await t.tool("factory_reply_to_discussion", architect, { deliveryId: entry.id, text: "I’ll check landscape too." });
+    await t.tool("factory_reply_to_discussion", architect, { deliveryId: entry.id, text: "Repeat" });
+    expect((await details()).unread).toBe(true);
+    expect((await details()).posts.map(({ text }) => text)).toEqual(["Inbox · Try the phone layout.", "The composer fits.", "I’ll check landscape too."]);
+    await t.rpc("sendDiscussion", { ...link, channelId: "inbox-follow-ups", text: "What about a smaller phone?" });
+    expect(t.sent.at(-1)).toMatchObject({ threadId: architect, text: expect.stringContaining("What about a smaller phone?") });
+  });
+
+  it("opens a discussion after a bare option only when the addressed agent replies", async () => {
+    await t.harness.behavior.runCli(["prompt", "architect", "Start"], { projectId: PROJECT });
+    await t.harness.behavior.runCli(["prompt", "mechanic", "Start"], { projectId: PROJECT });
+    const architect = t.spawned.find(({ title }) => title === "Architect")!.id;
+    const mechanic = t.spawned.find(({ title }) => title === "Mechanic")!.id;
+    await t.tool("factory_ask_founder", architect, { kind: "decision", question: "Which version?", options: ["Small", "Large"] });
+    const entry = (await t.state()).inbox[0]!;
+    await t.rpc("answer", { entryId: entry.id, answer: "A. Small" });
+    expect(await t.rpc("inboxDiscussion", { entryId: entry.id })).toBeNull();
+    expect(JSON.stringify(await t.tool("factory_reply_to_discussion", mechanic, { deliveryId: entry.id, text: "Wrong agent" }))).toContain("not sent");
+    await t.tool("factory_reply_to_discussion", architect, { deliveryId: entry.id, text: "Small is ready." });
+    expect(await t.rpc("inboxDiscussion", { entryId: entry.id })).toMatchObject({ projectId: PROJECT });
+  });
+
+  it("lets only the standing owners start an unread discussion hosted by another thread", async () => {
+    await t.harness.behavior.runCli(["prompt", "architect", "Start"], { projectId: PROJECT });
+    await t.harness.behavior.runCli(["prompt", "mechanic", "Start"], { projectId: PROJECT });
+    await t.harness.behavior.runCli(["prompt", "deployer", "Start"], { projectId: PROJECT });
+    const architect = t.spawned.find(({ title }) => title === "Architect")!.id;
+    const host = t.spawned.find(({ title }) => title === "Mechanic")!.id;
+    const deployer = t.spawned.find(({ title }) => title === "Deployer")!.id;
+    const input = { channelId: "Food tracking", newChannel: true, title: "Talk it through", text: "How should logging work?", threadId: host };
+    expect(JSON.stringify(await t.tool("factory_start_discussion", deployer, input))).toContain("Only this project");
+    await t.tool("factory_start_discussion", architect, input);
+    const repeated = await t.tool("factory_start_discussion", architect, { ...input, text: "This must not be lost silently." });
+    expect(JSON.stringify(repeated)).toContain("Nothing was posted");
+    const index = await t.rpc<{ topics: { id: string; channelId: string; unread: boolean; title: string }[] }>("conversations", { projectId: PROJECT });
+    expect(index.topics).toHaveLength(1);
+    const { id, channelId, unread } = index.topics[0]!;
+    expect(unread).toBe(true);
+    await t.rpc("sendDiscussion", { projectId: PROJECT, topicId: id, channelId, text: "Start with photos." });
+    expect(t.sent.at(-1)).toMatchObject({ threadId: host, text: expect.stringContaining("Start with photos.") });
+    const deliveryId = /deliveryId ([a-f0-9-]{36})/.exec(t.sent.at(-1)!.text)![1];
+    await t.tool("factory_reply_to_discussion", host, { deliveryId, text: "Let’s work through photos first." });
+    expect(await t.rpc("discussion", { projectId: PROJECT, topicId: id })).toMatchObject({
+      posts: [{ text: input.text }, { text: "Start with photos." }, { text: "Let’s work through photos first." }],
+    });
+    const detail = () => t.rpc<{ unread: boolean; posts: { id: string; text: string }[] }>("discussion", { projectId: PROJECT, topicId: id });
+    const beforeUpdate = await detail();
+    await t.rpc("markDiscussionRead", { projectId: PROJECT, topicId: id, postId: beforeUpdate.posts.at(-1)!.id });
+    await expect(t.tool("factory_reply_to_discussion", architect, { topicId: id, text: "Not my topic" })).rejects.toThrow("thread hosting");
+    expect(JSON.stringify(await t.tool("factory_reply_to_discussion", deployer, { topicId: id, text: "Not a standing owner" }))).toContain("Architect or Mechanic");
+    await expect(t.tool("factory_ask_founder", architect, { kind: "todo", question: "Do not create this.", discussionTopicId: id })).rejects.toThrow("thread hosting");
+    await expect(t.tool("factory_reply_to_discussion", host, { topicId: id, deliveryId, text: "Ambiguous" })).rejects.toThrow();
+    await t.tool("factory_ask_founder", host, { kind: "todo", question: "Try photo logging.", discussionTopicId: id });
+    const ask = (await t.state()).inbox.find(entry => entry.question === "Try photo logging.")!;
+    expect(await t.rpc("inboxDiscussion", { entryId: ask.id })).toEqual({ projectId: PROJECT, topicId: id });
+    expect(await detail()).toMatchObject({ unread: false, posts: [...beforeUpdate.posts, { text: "Inbox · Try photo logging." }] });
+    await t.tool("factory_reply_to_discussion", host, { topicId: id, text: "Photo logging is ready for your test." });
+    expect((await detail()).unread).toBe(true);
+    expect((await detail()).posts.at(-1)?.text).toBe("Photo logging is ready for your test.");
+  });
+
 });

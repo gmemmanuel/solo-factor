@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const keep = process.argv.includes("--keep");
-const work = join(root, ".context", "live");
+const work = join(root, ".context", process.env.LIVE_CHECK_PORT ? `live-${process.env.LIVE_CHECK_PORT}` : "live");
 const dataDir = join(work, "data");
 const repoDir = join(work, "repo");
 const echoDir = join(work, "echo-provider");
@@ -367,7 +367,7 @@ async function runButtonChecks(entry, otherThread = null) {
     await page.screenshot({ path: join(work, "page-lanes.png") });
     check("swimlanes have their own page", lanes && (await page.locator('[data-testid="inbox-entry"]').count()) === 0);
     const headers = (await page.locator("thead th").allInnerTexts()).map((text) => text.trim());
-    check("swimlane columns read Track, Next up, In Progress, Done", headers.join("|") === "Track|Next up|In Progress|Done", headers.join("|"));
+    check("Board columns show the group, Next up, In Progress, and Done", /^(Area|Track)\|Next up\|In Progress\|Done$/.test(headers.join("|")), headers.join("|"));
     await page.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory-settings`);
     const settings = await page.locator('[data-testid="sign-ins"]').waitFor({ timeout: 30_000 }).then(() => true, () => false);
     await page.screenshot({ path: join(work, "page-settings.png") });
@@ -1161,7 +1161,7 @@ function seedBacklog() {
   ];
   for (const [type, priority, status, shelf, title] of seed) {
     const body = title === RICH_TITLE ? ["--body", RICH_BODY] : [];
-    bb(["solo-factor", "ticket", "new", "--type", type, "--priority", priority, "--status", status, "--category", shelf, "--shelf", shelf, "--title", title, "--project-name", "Coaching", "--project", project, ...body]);
+    bb(["solo-factor", "ticket", "new", "--type", type, "--priority", priority, "--status", status, "--category", shelf, "--shelf", shelf, "--title", title, "--project-name", "Payments", "--project", project, ...body]);
   }
 }
 
@@ -1205,12 +1205,12 @@ async function shots() {
   mkdirSync(join(vaultDir, "Tickets"), { recursive: true });
   bb(["solo-factor", "tickets-config", "--path", join(vaultDir, "Tickets"), "--prefix", "LIVE", "--project", project]);
   for (const [type, priority, title] of [["bug", "high", "Checkout approves a card for the athlete"], ["feature", "high", "Second"], ["chore", "high", "Third"]]) {
-    bb(["solo-factor", "ticket", "new", "--type", type, "--priority", priority, "--title", title, "--project-name", "Coaching", "--project", project]);
+    bb(["solo-factor", "ticket", "new", "--type", type, "--priority", priority, "--title", title, "--project-name", "Payments", "--project", project]);
   }
   seedBacklog();
   bb(["solo-factor", "ticket", "set", "LIVE-3", "--status", "done", "--project", project]);
   bb(["solo-factor", "enqueue", "LIVE-1", "Checkout approves a card for the athlete", "--lane", "Checkout", "--pipeline", "reviewed", "--project", project]);
-  bb(["solo-factor", "enqueue", "LIVE-2", "Second", "--lane", "Checkout", "--pipeline", "reviewed", "--project", project]);
+  bb(["solo-factor", "enqueue", "LIVE-2", "Second", "--lane", "Second queue", "--pipeline", "reviewed", "--project", project]);
   bb(["settings", "general", "onboardingCompletedAt", String(Date.now())]);
   const executablePath = findOrInstallBrowser();
   const { chromium } = await import("playwright-core");
@@ -1222,6 +1222,15 @@ async function shots() {
         await page.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/${path}`);
         await page.waitForTimeout(4000);
         await page.screenshot({ path: join(dir, `${device}-${name}.png`), fullPage: true });
+        if (name === "board") {
+          const groupBy = page.getByLabel("Group by");
+          const area = page.locator('[data-testid="lane"]:visible, [data-testid="lane-card"]:visible').filter({ hasText: "Payments" });
+          check(`${device} Board groups two scheduling lanes in Payments`, await area.locator('[data-testid="ticket"]').count() === 2);
+          await groupBy.selectOption("queue");
+          const visible = page.locator('[data-testid="lane"]:visible, [data-testid="lane-card"]:visible');
+          check(`${device} Board can show scheduling lanes`, await visible.filter({ hasText: "Second queue" }).count() === 1);
+          await groupBy.selectOption("area");
+        }
       }
       // The ticket panel, opened from the Backlog, and its text editor where there is one.
       await page.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory-backlog`);
@@ -1270,6 +1279,386 @@ async function shots() {
   console.log(`Screenshots in ${dir}`);
 }
 
+async function conversationChecks() {
+  // Without this bb shows its own first-run screen instead of the page.
+  bb(["settings", "general", "onboardingCompletedAt", String(Date.now())]);
+  const { chromium } = await import("playwright-core");
+  const browser = await chromium.launch({ executablePath: findOrInstallBrowser() });
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await page.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory-conversations`);
+    await page.locator("style[data-solo-factor-reply-pill]").waitFor({ state: "attached" });
+    const badgeLabels = ["Inbox, 15 waiting on you", "Conversations, 99 unread discussions", "Board, 100 in flight", "Inbox, 101 waiting on you"];
+    const badges = await page.evaluate((labels) => labels.map((label) => {
+      const button = document.createElement("button");
+      button.setAttribute("aria-label", label);
+      const badge = document.createElement("span");
+      badge.dataset.navRailBadge = "count";
+      const text = document.createElement("span");
+      text.textContent = "9+";
+      badge.append(text);
+      button.append(badge);
+      document.body.append(button);
+      const rendered = getComputedStyle(text, "::after").content;
+      button.remove();
+      return JSON.parse(rendered);
+    }), badgeLabels);
+    check("Factory sidebar number pills show counts through 99 and cap at 99+",
+      badges.join(",") === "15,99,99+,99+");
+    await page.getByRole("button", { name: "Bugs", exact: true }).click();
+    await page.getByRole("button", { name: "New discussion", exact: true }).click();
+    await page.getByRole("textbox", { name: "Message", exact: true }).fill("How should the hero crop look on a phone?");
+    await page.getByLabel("Architect", { exact: true }).check();
+    check("the founder can address the Architect, with release and dependency roles left out of the picker",
+      await page.getByLabel("Deployer", { exact: true }).count() === 0 &&
+      await page.getByLabel("Integrator", { exact: true }).count() === 0);
+    await page.getByRole("button", { name: "Send message", exact: true }).tap();
+    await page.getByRole("heading", { name: "Untitled discussion", exact: true }).waitFor({ timeout: 20_000 });
+    const actual = await page.locator("article").getByText("How should the hero crop look on a phone?", { exact: true }).waitFor({timeout: 20_000}).then(()=>true,()=>false);
+    check("a conversation starts on a phone with a message and recipient before a title", actual &&
+      await page.getByRole("heading", { name: "Untitled discussion" }).isVisible() &&
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+    const phoneMessage = page.getByRole("textbox", { name: "Message", exact: true });
+    const phoneReply = page.getByRole("button", { name: "Reply", exact: true });
+    check("the phone reply composer starts collapsed",
+      await phoneReply.isVisible() && !await phoneMessage.isVisible());
+    await phoneReply.click();
+    await phoneMessage.fill("A saved draft :wave:");
+    await page.getByRole("button", { name: "Collapse composer" }).click();
+    const continueDraft = page.getByRole("button", { name: "Continue draft", exact: true });
+    check("collapsing the phone composer keeps the draft",
+      await continueDraft.isVisible() && !await phoneMessage.isVisible());
+    await continueDraft.click();
+    check("the phone composer restores the draft when reopened", await phoneMessage.inputValue() === "A saved draft :wave:");
+    await phoneMessage.fill("A saved draft :roc");
+    await page.getByRole("option", { name: ":rocket:", exact: true }).click();
+    check("an emoji suggestion uses the full catalog and replaces the partial shortcode",
+      await phoneMessage.inputValue() === "A saved draft 🚀");
+    const picker = page.getByRole("listbox", { name: "Emoji suggestions" });
+    await phoneMessage.fill("A saved draft :");
+    check("every phone emoji suggestion can be tapped without scrolling the picker",
+      await picker.getByRole("option").evaluateAll(options => options.length === 6 && options.every(option => {
+        const bounds = option.getBoundingClientRect();
+        return option.contains(option.ownerDocument.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+      })));
+    for (const [name, expected] of [[":wave:", "👋"], [":fire:", "🔥"]]) {
+      await phoneMessage.fill("A saved draft :");
+      await picker.getByRole("option", { name, exact: true }).tap({ timeout: 5000 });
+      const editor = await phoneMessage.elementHandle();
+      const inserted = await page.waitForFunction(({ area, text }) =>
+        area.value === text && area.ownerDocument.activeElement === area,
+      { area: editor, text: `A saved draft ${expected}` }, { timeout: 1500 }).then(() => true, () => false);
+      check(`a phone tap inserts the chosen ${name} suggestion with the editor focused`,
+        inserted, JSON.stringify({ value: await phoneMessage.inputValue() }));
+    }
+    await phoneMessage.fill("A saved draft :");
+    // A mobile tap must select its own option even if the browser never
+    // delivers a compatibility click after the touch sequence.
+    await page.evaluate(() => {
+      document.querySelector('[aria-label="Emoji suggestions"]').addEventListener("click", event => {
+        event.preventDefault();
+        event.stopPropagation();
+      }, { capture: true, once: true });
+    });
+    await picker.getByRole("option", { name: ":heart:", exact: true }).tap({ timeout: 5000 });
+    check("a non-first emoji touch succeeds without a browser click",
+      await phoneMessage.inputValue() === "A saved draft ❤️");
+    await phoneMessage.fill("A saved draft :roc ");
+    check("a space dismisses emoji suggestions", !await page.getByRole("listbox", { name: "Emoji suggestions" }).isVisible());
+    await phoneMessage.fill("");
+    await page.getByRole("button", { name: "Collapse composer" }).click();
+    const architect = await until(() => threads().find((thread) => thread.title === "Architect"));
+    const delivered = await until(() => {
+      const log = bb(["thread", "log", architect.id, "--all"]);
+      return log.includes("How should the hero crop look on a phone?") && log.includes("factory_reply_to_discussion");
+    });
+    check("the existing standing agent receives a conversation prompt", delivered === true);
+    const deliveryId = /deliveryId ([a-f0-9-]{36})/.exec(bb(["thread", "log", architect.id, "--all"]))?.[1];
+    const replyFile = join(work, "discussion-reply.md");
+    writeFileSync(replyFile, "Keep the product and its price visible. :wave:");
+    const desktop = await browser.newPage({ viewport: { width: 1280, height: 850 } });
+    const discussionUrl = page.url();
+    await desktop.goto(discussionUrl);
+    const desktopMessage = desktop.getByRole("textbox", { name: "Message", exact: true });
+    await desktopMessage.fill("Desktop :");
+    const desktopOption = desktop.getByRole("option", { name: ":wave:", exact: true });
+    const desktopHit = await desktopOption.evaluate(option => {
+      const bounds = option.getBoundingClientRect();
+      return option.contains(option.ownerDocument.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+    });
+    if (desktopHit) await desktopOption.click();
+    check("a desktop click can reach and insert a non-first emoji suggestion",
+      desktopHit && await desktopMessage.inputValue() === "Desktop 👋");
+    await desktopMessage.fill("");
+    await page.getByRole("button", { name: "Close discussion", exact: true }).click();
+    await desktop.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory-conversations`);
+    if (deliveryId) bb(["solo-factor", "reply-to-discussion", deliveryId, "--file", replyFile, "--title", "Hero framing"], as(architect.id));
+    const unread = desktop.getByRole("button", { name: "Unread 1", exact: true });
+    await unread.waitFor({ timeout: 15_000 });
+    const railUnread = desktop.getByRole("button", { name: /Conversations.*1 unread discussion|1 unread discussion.*Conversations/i })
+      .or(desktop.locator('[aria-label="1 unread discussion"], [title="1 unread discussion"]')).first();
+    check("a new reply updates the Conversations rail and unread navigation",
+      await railUnread.waitFor({ timeout: 15_000 }).then(() => true, () => false));
+    await page.goto(discussionUrl);
+    check("the addressed thread can reply by CLI and give the discussion its first title",
+      await page.getByRole("heading", { name: "Hero framing", exact: true }).waitFor({ timeout: 15_000 }).then(() => true, () => false) &&
+      await page.getByText("Keep the product and its price visible. 👋", { exact: true }).waitFor({ timeout: 15_000 }).then(() => true, () => false));
+    check("reading in one window clears the Conversations rail badge in another",
+      await railUnread.waitFor({ state: "detached", timeout: 15_000 }).then(() => true, () => false) &&
+      await desktop.getByRole("button", { name: "Unread", exact: true }).isVisible());
+    const longPressTitle = async () => {
+      const title = await page.getByRole("heading", { exact: true, name: /^(Hero framing|Hero crop.*)$/ }).getByRole("button").boundingBox();
+      const session = await page.context().newCDPSession(page);
+      try {
+        await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: title.x + 20, y: title.y + title.height / 2 }] });
+        await page.waitForTimeout(550);
+        await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await page.getByRole("textbox", { name: "Discussion title", exact: true }).waitFor();
+      } finally { await session.detach(); }
+    };
+    await page.getByRole("button", { name: "Hero framing", exact: true }).tap();
+    check("a quick tap on the phone title keeps the discussion open without editing",
+      !await page.getByRole("textbox", { name: "Discussion title", exact: true }).isVisible());
+    await longPressTitle();
+    await page.screenshot({ path: join(work, "phone-title-edit.png") });
+    await page.getByRole("textbox", { name: "Discussion title", exact: true }).fill("Hero crop");
+    await page.getByRole("button", { name: "Save", exact: true }).tap();
+    await page.getByRole("heading", { name: /^Hero crop/ }).waitFor();
+    const longTitle = "Hero crop and how we should frame the whole product for a long review discussion on a phone";
+    await longPressTitle();
+    await page.getByRole("textbox", { name: "Discussion title", exact: true }).fill(longTitle);
+    await page.getByRole("button", { name: "Save", exact: true }).tap();
+    const longHeading = page.getByRole("heading", { name: longTitle, exact: true });
+    await longHeading.waitFor();
+    if (!await phoneMessage.isVisible()) await page.getByRole("button", { name: /^(Reply|Continue draft)$/ }).tap();
+    await phoneMessage.fill("A reply while the phone keyboard is visible");
+    await page.locator('input[type="file"]').setInputFiles({ name: "proof.png", mimeType: "image/png", buffer: makePng(12,12,()=>[37,100,143]) });
+    await page.getByRole("button", { name: "Open image 1", exact: true }).waitFor();
+    const keyboardTop = await page.evaluate(() => {
+      const viewport = window.visualViewport;
+      const height = 450;
+      Object.defineProperty(viewport, "height", { configurable: true, value: height });
+      viewport.dispatchEvent(new Event("resize"));
+      return height + viewport.offsetTop;
+    });
+    const sendBox = await page.getByRole("button", { name: "Send message", exact: true }).boundingBox();
+    const messageBox = await page.getByLabel("Discussion messages", { exact: true }).boundingBox();
+    const collapseBox = await page.getByRole("button", { name: "Collapse composer" }).boundingBox();
+    const attachmentBox = await page.getByRole("button", { name: "Open image 1", exact: true }).boundingBox();
+    check("the long phone title and attachment leave the thread and Send visible above the keyboard",
+      await longHeading.getByRole("button").evaluate(node => node.scrollWidth > node.clientWidth && node.getBoundingClientRect().height < 30) &&
+      sendBox && collapseBox && attachmentBox && messageBox && messageBox.height >= 100 &&
+      sendBox.y + sendBox.height <= keyboardTop + 1 &&
+      Math.abs(sendBox.y - collapseBox.y) < 2 && Math.abs(sendBox.y + sendBox.height / 2 - attachmentBox.y - attachmentBox.height / 2) < 8);
+    await page.screenshot({ path: join(work, "phone-reply-compact.png") });
+    await phoneMessage.focus();
+    await page.getByRole("button", { name: "Remove image 1", exact: true }).tap();
+    check("one touch removes an attachment while the phone composer retains focus",
+      !await page.getByRole("button", { name: "Open image 1", exact: true }).isVisible() &&
+      await phoneMessage.evaluate(node => node === document.activeElement));
+
+    await page.evaluate(() => {
+      Reflect.deleteProperty(window.visualViewport, "height");
+      window.visualViewport.dispatchEvent(new Event("resize"));
+    });
+    await phoneMessage.fill("");
+    await page.getByRole("button", { name: "Collapse composer" }).click();
+    await longPressTitle();
+    await page.getByRole("textbox", { name: "Discussion title", exact: true }).fill("Hero crop");
+    await page.getByRole("button", { name: "Save", exact: true }).tap();
+    await page.reload();
+    check("discussion text and a renamed title survive a reload", await page.getByRole("heading", { name: /^Hero crop/ }).waitFor().then(()=>true,()=>false));
+    await page.locator("article").getByText("How should the hero crop look on a phone?", { exact: true }).waitFor();
+    await page.screenshot({ path: join(work,"phone-conversation.png") });
+    await page.getByRole("button", { name: "Reply", exact: true }).click();
+    await page.screenshot({ path: join(work,"phone-composer-open.png") });
+    await desktop.goto(discussionUrl);
+    await desktop.getByRole("heading", { name: /^Hero crop/ }).waitFor();
+    check("reading the discussion clears its unread count", await desktop.getByRole("button", { name: "Unread", exact: true }).waitFor().then(() => true, () => false));
+    check("the meter shows recent aggregate CPU load",
+      await desktop.getByTestId("machine-cpu").waitFor({ timeout: 22_000 }).then(() => true, () => false) &&
+      /^CPU (100|[0-9]{1,2})%$/.test(await desktop.getByTestId("machine-cpu").innerText()));
+    check("the discussion opens next to its title-only list",
+      await desktop.getByRole("button", { name: /^Hero crop/ }).and(desktop.locator("[aria-current]")).isVisible() &&
+      await desktop.getByRole("complementary", { name: "Discussion" }).isVisible());
+    const listHeader = await desktop.locator("main > header").boundingBox();
+    const threadHeader = await desktop.getByRole("complementary", { name: "Discussion" }).locator("header").boundingBox();
+    const firstRow = await desktop.getByRole("button", { name: /^Hero crop/ }).and(desktop.locator("[aria-current]")).boundingBox();
+    check("desktop pane rules align and the selected first row clears the header",
+      listHeader && threadHeader && firstRow &&
+      Math.abs(listHeader.y + listHeader.height - threadHeader.y - threadHeader.height) < 1 &&
+      firstRow.y - listHeader.y - listHeader.height >= 6);
+    check("the Architect stays selected for the next message",
+      await desktop.getByLabel("Architect", { exact: true }).isChecked());
+    const message = desktop.getByRole("textbox", { name: "Message", exact: true });
+    await message.fill("Keep my draft between pages.");
+    await desktop.locator('input[type="file"]').setInputFiles({ name:"proof.png", mimeType:"image/png", buffer:makePng(12,12,()=>[37,100,143]) });
+    await desktop.getByRole("button", { name: "Open image 1", exact: true }).locator("img").waitFor();
+    await desktop.getByRole("button", { name: "Close discussion", exact: true }).click();
+    await desktop.getByRole("button", { name: /^Hero crop/ }).and(desktop.locator("[aria-current]")).click();
+    check("the discussion draft and numbered media survive closing and reopening",
+      await message.inputValue() === "Keep my draft between pages." &&
+      await desktop.getByRole("button", { name: "Open image 1", exact: true }).isVisible());
+    await message.press("Enter");
+    check("desktop Enter sends the draft and keeps the remembered recipient",
+      await desktop.locator("article").getByText("Keep my draft between pages.", { exact: true }).waitFor().then(()=>true,()=>false) &&
+      await desktop.getByLabel("Architect", { exact: true }).isChecked());
+    await desktop.screenshot({ path: join(work,"desktop-conversation.png") });
+    const longMessage = Array.from({ length: 35 }, (_, i) => `Independent scroll example ${i + 1}.`).join("\n\n");
+    await message.fill(longMessage);
+    await message.press("Enter");
+    await desktop.getByText("Independent scroll example 35.", { exact: true }).waitFor();
+    check("pending deliveries show one Waiting line per agent",
+      await desktop.getByText("Waiting for Architect", { exact: true }).count() === 1);
+    const messagePane = desktop.locator('[aria-label="Discussion messages"]');
+    check("a long discussion keeps its list and composer visible while messages scroll",
+      await messagePane.evaluate((pane) => pane.scrollHeight > pane.clientHeight && pane.scrollTop > 0) &&
+      await message.isVisible() && await desktop.getByRole("button", { name: /^Hero crop/ }).and(desktop.locator("[aria-current]")).isVisible());
+    await until(() => threads().find((thread) => thread.id === architect.id && thread.status === "idle"));
+    bb(["thread", "tell", architect.id, "factory-test-hold-running-turn"]);
+    await until(() => threads().find((thread) => thread.id === architect.id && thread.status === "active"));
+    await message.fill("Leave this for after the running turn.");
+    await desktop.getByRole("button", { name: "Queue", exact: true }).click();
+    const queued = await until(() => JSON.parse(bb(["thread", "queue", "list", architect.id, "--json"])).find((item) => JSON.stringify(item).includes("Leave this for after the running turn.")));
+    check("Queue defers a discussion message while the Architect is working", Boolean(queued));
+    for (const item of JSON.parse(bb(["thread", "queue", "list", architect.id, "--json"]))) bb(["thread", "queue", "delete", architect.id, item.id]);
+    bb(["thread", "stop", architect.id]);
+    bb(["solo-factor","ask","Try the framing check.","--todo"],as(architect.id));
+    await desktop.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory`);
+    await desktop.getByTestId("inbox-tile-question").filter({hasText:"Try the framing check."}).first().click();
+    await desktop.getByRole("button",{name:/Ask a follow-up/}).click();
+    await desktop.getByRole("heading",{name:"Try the framing check.",exact:true}).waitFor();
+    check("an Inbox action opens a discussion in Inbox Follow-ups",
+      await desktop.getByRole("heading",{name:"Inbox Follow-ups",exact:true}).isVisible());
+
+    await desktop.getByRole("button", { name: "Close discussion", exact: true }).click();
+    const previousRow = desktop.getByRole("button", { name: /^Try the framing check/ });
+    check("the closed channel list shows the latest message time",
+      await previousRow.locator("time[datetime]").waitFor({ timeout: 15_000 }).then(() => true, () => false));
+    await desktop.getByRole("button", { name: "New discussion", exact: true }).click();
+    await desktop.getByRole("textbox", { name: "Discussion title" }).fill("Named from the start");
+    await message.fill("Keep the title I wrote.");
+    await desktop.getByRole("button", { name: "Send message", exact: true }).click();
+    check("the founder can set the title of a new discussion",
+      await desktop.getByRole("heading", { name: "Named from the start" }).waitFor({ timeout: 15_000 }).then(() => true, () => false));
+
+    bb(["solo-factor", "ask", "Check the small screen.", "--todo"], as(architect.id));
+    const entry = status().inbox.find(({ question }) => question === "Check the small screen.");
+    await page.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory`);
+    await page.getByTestId("inbox-tile-question").filter({ hasText: entry.question }).first().click();
+    const card = page.getByTestId("inbox-entry").filter({ hasText: entry.question });
+    await card.getByTestId("inbox-reply").fill("It fits. Can we try landscape too?");
+    await card.getByRole("button", { name: "Send", exact: true }).tap();
+    const routed = await until(() => {
+      const log = bb(["thread", "log", architect.id, "--all"]);
+      return log.includes(`deliveryId ${entry.id}`) && log.includes("It fits. Can we try landscape too?");
+    });
+    check("one phone tap sends the Inbox answer with its discussion delivery ID", routed === true);
+    const conversationsUrl = `http://127.0.0.1:${PORT}/plugins/solo-factor/factory-conversations`;
+    await desktop.goto(conversationsUrl);
+    writeFileSync(replyFile, "Yes, I’ll test landscape.");
+    bb(["solo-factor", "reply-to-discussion", entry.id, "--file", replyFile], as(architect.id));
+    check("the reply to an ordinary Inbox answer shows an unread badge",
+      await desktop.getByRole("button", { name: "Unread 1", exact: true }).waitFor({ timeout: 15_000 }).then(() => true, () => false));
+    await desktop.getByRole("button", { name: /^Inbox Follow-ups/ }).click();
+    await desktop.getByRole("button", { name: new RegExp("^" + entry.question) }).click();
+    check("Inbox Follow-ups contains the founder’s words and the agent’s reply",
+      await desktop.getByText("It fits. Can we try landscape too?", { exact: true }).waitFor({ timeout: 15_000 }).then(() => true, () => false) &&
+      await desktop.getByText("Yes, I’ll test landscape.", { exact: true }).isVisible());
+    await message.fill("Also check an older phone.");
+    await message.press("Enter");
+    check("the conversation follow-up reaches the Architect",
+      await until(() => bb(["thread", "log", architect.id, "--all"]).includes("Also check an older phone.")) === true);
+
+    const side = JSON.parse(bb(["thread", "spawn", "--project", project, "--new-environment", "worktree",
+      "--provider", "echo-agent", "--model", "echo-1", "--prompt", "Host the gift card discussion.", "--json"]));
+    const hostId = side.threadId ?? side.id;
+    writeFileSync(replyFile, "Let’s talk about gift cards.");
+    const imageFile = join(work, "gift-card-test.png");
+    writeFileSync(imageFile, makePng(12, 12, () => [40, 90, 110]));
+    const create = ["solo-factor", "start-discussion", "--channel", "Gift cards", "--new-channel",
+      "--title", "Gift cards: talk it through", "--file", replyFile, "--thread", hostId, "--image", imageFile];
+    const created = bb(create, as(architect.id));
+    const repeated = bb(create, as(architect.id));
+    check("starting the same hosted discussion again says nothing was posted and returns the same topic",
+      repeated.includes("Nothing was posted") && repeated.match(/Topic ID ([a-f0-9-]+)/)?.[1] === created.match(/Topic ID ([a-f0-9-]+)/)?.[1]);
+    await desktop.getByRole("button", { name: /^Gift cards/ }).click();
+    await desktop.getByRole("button", { name: /^Gift cards: talk it through/ }).click();
+    check("an agent can open a discussion with its mockup attached",
+      await desktop.getByText("Let’s talk about gift cards.", { exact: true }).waitFor({ timeout: 15_000 }).then(() => true, () => false) &&
+      await desktop.getByRole("button", { name: "Open image 1", exact: true }).isVisible());
+    await message.fill("Can we start with email?");
+    await message.press("Enter");
+    const sideDelivery = await until(() => /deliveryId ([a-f0-9-]{36})/.exec(bb(["thread", "log", hostId, "--all"]))?.[1]);
+    writeFileSync(replyFile, "Yes, we can start with email.");
+    bb(["solo-factor", "reply-to-discussion", sideDelivery, "--file", replyFile], as(hostId));
+    check("the designated side thread replies in its own discussion",
+      await desktop.getByText("Yes, we can start with email.", { exact: true }).waitFor({ timeout: 15_000 }).then(() => true, () => false));
+
+
+    writeFileSync(replyFile, "The latest customer notes are here.");
+    const hosted = bb(["solo-factor", "start-discussion", "--channel", "Gift cards",
+      "--title", "Customer notes", "--file", replyFile], as(architect.id));
+    const topicId = hosted.match(/Topic ID ([a-f0-9-]+)/)?.[1];
+    await desktop.getByRole("button", { name: /^Customer notes/ }).click();
+    await desktop.getByText("The latest customer notes are here.", { exact: true }).waitFor();
+    await desktop.getByRole("button", { name: "Close discussion" }).click();
+    await desktop.getByRole("button", { name: /^Unread(?: |$)/ }).click();
+    writeFileSync(replyFile, "The customer’s order is ready to review.");
+    if (topicId) bb(["solo-factor", "reply-to-discussion", "--topic", topicId, "--file", replyFile], as(architect.id));
+    const notesRow = desktop.getByRole("button", { name: /^Customer notes/ });
+    check("a hosted topic update is unread after the discussion was read",
+      await notesRow.waitFor({ timeout: 15_000 }).then(() => true, () => false));
+    await notesRow.click();
+    check("the hosted topic update appears in the existing discussion",
+      await desktop.getByText("The customer’s order is ready to review.", { exact: true }).waitFor({ timeout: 15_000 }).then(() => true, () => false));
+
+
+    const channelRows = page => page.getByRole("navigation", { name: "Conversations" }).locator("[data-channel-id]");
+    const gripName = "Reorder Improving the Factory";
+    const grip = desktop.getByRole("button", { name: gripName, exact: true });
+    const from = await grip.boundingBox();
+    const first = await channelRows(desktop).first().boundingBox();
+    await desktop.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await desktop.mouse.down();
+    await desktop.mouse.move(first.x + first.width / 2, first.y + first.height / 4, { steps: 8 });
+    await desktop.mouse.up();
+    await channelRows(desktop).first().getByRole("button", { name: gripName, exact: true }).waitFor();
+    check("mouse dragging reorders channels without closing the discussion",
+      await desktop.getByText("The customer’s order is ready to review.", { exact: true }).isVisible());
+    await desktop.reload();
+    check("the dragged channel stays first after reloading",
+      await channelRows(desktop).first().getByRole("button", { name: gripName, exact: true })
+        .waitFor({ timeout: 15_000 }).then(() => true, () => false));
+
+    const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await phone.goto(conversationsUrl);
+    const phoneGrip = channelRows(phone).first().getByRole("button", { name: gripName, exact: true });
+    await phoneGrip.waitFor();
+    const touchFrom = await phoneGrip.boundingBox();
+    const second = await channelRows(phone).nth(1).boundingBox();
+    const cdp = await phone.context().newCDPSession(phone);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [
+      { x: touchFrom.x + touchFrom.width / 2, y: touchFrom.y + touchFrom.height / 2 },
+    ] });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [
+      { x: second.x + second.width / 2, y: second.y + second.height * 0.85 },
+    ] });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    check("touch dragging updates the order in the other window",
+      await channelRows(desktop).nth(1).getByRole("button", { name: gripName, exact: true })
+        .waitFor({ timeout: 15_000 }).then(() => true, () => false));
+
+    await grip.press("ArrowUp");
+    check("keyboard users can also move a channel with its grip",
+      await channelRows(desktop).first().getByRole("button", { name: gripName, exact: true })
+        .waitFor({ timeout: 15_000 }).then(() => true, () => false));
+
+  } finally {
+    await browser.close();
+  }
+}
+
 /** The Performance page, from invented logs, tickets and fixes. */
 async function performanceChecks() {
   const executablePath = findOrInstallBrowser();
@@ -1298,6 +1687,16 @@ async function performanceChecks() {
     const spent = await totals(page, "tokens");
     check("tokens are the project's sessions only", sum(spent) === 24 * 2_000_000 + 5_000_000, spent.join(","));
     check("dev QA spend has its own chart, in dollars", sum(await totals(page, "qa")) === 41 * 1.25 + 21 * 3 + 20 * 2, (await totals(page, "qa")).join(","));
+    for (const chart of ["qa", "tokens"]) {
+      await page.locator(`[data-testid="performance-${chart}-column"]`).last().click();
+      const detail = page.getByTestId("performance-spend-details");
+      const ticket = detail.locator('tr[data-owner="PERF-1"]');
+      const visible = await ticket.waitFor({ timeout: 5_000 }).then(() => true, () => false);
+      check(`the ${chart} chart opens the shared spend drill-down`, visible && (await ticket.textContent())?.includes("Ticket 1") === true, (await detail.innerText()).slice(0, 260));
+      if (chart === "qa") await page.screenshot({ path: join(work, "desktop-performance-detail.png") });
+      await detail.getByRole("button", { name: "Tokens spent" }).click();
+      await page.keyboard.press("Escape");
+    }
     check("fixes to users' data have their own chart", sum(await totals(page, "fixes")) === 3);
     await page.locator('[data-testid="performance-size"] button', { hasText: "Size" }).click();
     check("the merged chart can be sized by tokens", sum(await totals(page, "merged")) === 24 * 2_000_000);
@@ -1319,6 +1718,13 @@ async function performanceChecks() {
     await phone.locator('[data-testid="performance-merged"]').waitFor({ timeout: 30_000 }).catch(() => undefined);
     await phone.screenshot({ path: join(work, "phone-performance.png"), fullPage: true });
     check("the Performance page fits a phone", (await phone.locator('[data-testid="performance-merged"]').count()) === 1 && (await phone.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)));
+    await phone.locator('[data-testid="performance-qa-column"]').last().click();
+    const phoneDetail = phone.getByTestId("performance-spend-details");
+    const phoneTicket = phoneDetail.locator('tr[data-owner="PERF-1"]');
+    const phoneVisible = await phoneTicket.waitFor({ timeout: 5_000 }).then(() => true, () => false);
+    const phoneFits = await phoneDetail.evaluate((element) => element.scrollWidth <= element.clientWidth + 1);
+    check("the spend drill-down fits a phone", phoneVisible && phoneFits, await phoneDetail.innerText());
+    await phone.screenshot({ path: join(work, "phone-performance-detail.png") });
   } finally {
     await browser.close();
   }
@@ -1390,7 +1796,7 @@ async function main() {
 
     project = JSON.parse(bb(["project", "create", "--name", "Live check", "--root", repoDir, "--json"])).id;
     const availableSkills = new Set(JSON.parse(bb(["skill", "list", "--project", project, "--json"])).skills.map((skill) => skill.name));
-    check("BB loads the Mechanic and Cleaner charters", ["factory-mechanic", "factory-cleaner"].every((name) => availableSkills.has(name)));
+    check("BB loads the Mechanic and Compute Wizard charters", ["factory-mechanic", "factory-cleaner"].every((name) => availableSkills.has(name)));
     for (const role of ["architect", "plan-review", "build", "code-review", "ship", "mechanic"]) {
       bb(["solo-factor", "role", role, "--provider", "echo-agent", "--model", "echo-1", "--reasoning", "low", "--project", project]);
     }
@@ -1400,6 +1806,10 @@ async function main() {
       return;
     }
 
+    if (process.env.LIVE_CONVERSATIONS_ONLY === "1") {
+      await conversationChecks();
+      return;
+    }
     await performanceChecks();
     if (process.env.LIVE_PERFORMANCE_ONLY === "1") return;
 
@@ -1425,6 +1835,26 @@ async function main() {
       new RegExp(`${mainEnv}\\s+\\S+\\s+project-checkout`).test(environments),
       environments,
     );
+
+    if (process.env.LIVE_ARCHITECT_MCP === "1") {
+      const integration = join(root, "integrations", "architect-mcp");
+      try {
+        await new Promise((done, reject) => {
+          const test = spawn(process.execPath, ["--test", "connector.test.mjs"], {
+            cwd: integration,
+            env: { ...env, ARCHITECT_MCP_SCRATCH: JSON.stringify({ bb: bbBin, cwd: repoDir, project }) },
+            stdio: "inherit",
+          });
+          test.on("error", reject);
+          test.on("exit", (code) => code === 0 ? done() : reject(new Error(`Connector test exited ${code}`)));
+        });
+        const received = await until(() => lastMessage(architect.id).includes("synthetic MCP delivery") ? true : null);
+        check("the authenticated MCP connector reaches the existing Architect", received === true);
+      } catch (error) {
+        check("the authenticated MCP connector reaches the existing Architect", false, String(error));
+      }
+      if (process.env.LIVE_ARCHITECT_MCP_ONLY === "1") return;
+    }
 
     // --- lanes
     // Lanes no longer make a second ticket wait; room for one agent does.
@@ -1559,6 +1989,8 @@ async function main() {
         bb(["settings", "general", "onboardingCompletedAt", String(Date.now())]);
         const page = await browser?.newPage({ viewport: { width: 1400, height: 900 } });
         await page?.goto(`http://127.0.0.1:${PORT}/plugins/solo-factor/factory-lanes`);
+        const groupBy = page?.getByLabel("Group by");
+        if (await groupBy?.isVisible()) await groupBy.selectOption("queue");
         const column = page?.locator('[data-testid="lane"]:visible', { hasText: "Checkout" }).first().locator('[data-testid="in-progress-column"]');
         await column?.locator('[data-testid="ticket"]').nth(1).waitFor({ timeout: 30_000 }).catch(() => undefined);
         const keys = ((await column?.innerText().catch(() => "")) ?? "").match(/LIVE-\d+/g) ?? [];

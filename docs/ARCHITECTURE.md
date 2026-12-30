@@ -36,7 +36,7 @@ Founder ──► Architect (standing thread, main checkout)
 | Inbound hook | `server.ts` | `POST /api/v1/plugins/solo-factor/http/prompt` with the plugin token wakes a standing agent. Reachable from this machine only; bb's public address puts its own sign-in in front |
 | Backlog | `src/app/tickets.tsx`, `src/app/newTicket.tsx` | Backlog page, ticket panel, New ticket form; RPC `tickets`, `ticket`, `ticketImage`, `ticketUpdate`, `ticketCreate`, `ticketMove` |
 | Page | `app.tsx` | Nav panel at `/plugins/solo-factor/factory`, with an inbox count on the rail. An inbox answer is sent from the thread's own composer (a hidden `ThreadChat`), with the factory's context in an agent-only mention pill (`bb.ui.registerMentionProvider`, provider `inbox-answer`) |
-| Skills | `skills/` | `factory` (worker protocol); charters: `factory-architect` (Architect), `factory-mechanic` (Mechanic), `factory-observer` (Observer), `factory-deployer` (Deployer), `factory-integrator`, `factory-cleaner`, `factory-issue-owner`, `factory-contacts`; process defaults: `factory-debug`, `factory-plan`, `factory-review-plan`, `factory-build`, `factory-review-code`, `factory-ship`; and `factory-onboarding` |
+| Skills | `skills/` | `factory` (worker protocol); charters: `factory-architect` (Architect), `factory-mechanic` (Mechanic), `factory-observer` (Observer), `factory-deployer` (Deployer), `factory-integrator`, `factory-cleaner` (Compute Wizard), `factory-adviser` (Adviser), `factory-issue-owner`, `factory-contacts`; process defaults: `factory-debug`, `factory-plan`, `factory-review-plan`, `factory-build`, `factory-review-code`, `factory-ship`; and `factory-onboarding` |
 | Project profile | `templates/FACTORY.md` | Copied into a project by onboarding. Every bundled skill reads the project's copy first |
 | Packs | `packs/` | Stack-specific skills copied into a project (`mobile`) |
 
@@ -50,6 +50,18 @@ Founder ──► Architect (standing thread, main checkout)
 | Project | the product repository's `FACTORY.md` and its own skills; the planning repository | Commands, paths, gates, stack; tickets, plans, decisions |
 
 Which skills a thread gets is decided in `server.ts` (`bb.agents.configure`), keyed on the thread's plugin metadata: stage and owner threads get the protocol, the owner charter and the process skills; standing agents get the protocol, their charter, onboarding and the process skills; any other thread in a project with a factory gets `factory-contacts`.
+
+## Founder conversations
+
+The Factory database owns channels, discussions, posts, and reply delivery records. A discussion survives agent rotation because its history lives outside bb threads. An addressed agent gets a queued prompt with the recent transcript, the founder's new post, and an opaque delivery ID. Only the destination thread can post a reply with that ID, and repeating the reply call is safe. Agent side messages remain private. The first suggested title wins while a discussion is untitled. A founder rename takes precedence.
+
+Unread tracks the latest reply against the latest message shown to the founder. A late reply remains unread if the UI only acknowledged an older message. An Inbox action may refer to its originating discussion using the same delivery ID. The existing action and Run continue to use the Inbox path. The Adviser starts on demand and shares the standing-agent lifecycle, with its own charter and model settings.
+
+Inbox follow-ups are separate from resolving an Inbox action. A founder who opens a follow-up reuses the action's linked discussion, or starts one in the Inbox Follow-ups channel with the context of that action. Without an explicit recipient choice, a new follow-up uses the source action's reply route. Later messages reuse the discussion's saved recipients. Existing pre-preference discussions infer recipients from their delivery records. An explicit empty selection saves a post without delivery.
+
+Inbox text answers open or reuse the linked discussion. The composer carries the Inbox entry ID as a reply ID, and the reply is bound to the thread that received the answer. A bare choice can defer opening the discussion until the agent replies. An agent-started discussion keeps its default host thread in Factory storage, so a project side thread can receive and answer founder follow-ups. A retry with the same project, channel, host and opening title returns the existing topic.
+
+Conversation media uses the same project attachment upload and preview as Inbox. The discussion stores attachment references and forwards those references with the message. Drafts belong to the current browser, keyed by project and discussion or new-discussion channel.
 
 ## Configuration
 

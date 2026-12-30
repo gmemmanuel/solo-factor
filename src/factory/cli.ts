@@ -1,3 +1,4 @@
+import { replyToDiscussion, startDiscussion } from "./conversations.js";
 // `bb solo-factor …` — the same operations the Factory page and the agent tools
 // use, for agents and scripts. Argument parsing is deliberately small: flags
 // are `--name value`, everything else is positional.
@@ -36,6 +37,8 @@ export const CLI_COMMANDS = [
   { name: "tracker-sync", summary: "Ask the tracker about open tickets now; close those cancelled or done there", usage: "bb solo-factor tracker-sync [--project <id>]" },
   { name: "wait", summary: "Stage thread: mark the stage as waiting on another agent (same as factory_wait)", usage: "bb solo-factor wait <what you are waiting for…>" },
   { name: "note", summary: "Issue owner: replace the ticket note (same as factory_ticket_note)", usage: "bb solo-factor note <text…>" },
+  { name: "start-discussion", summary: "Start a founder-facing discussion as Architect or Mechanic", usage: "bb solo-factor start-discussion --channel <id-or-name> --title <title> --file <opening-message> [--new-channel] [--thread <id>] [--image <path>]" },
+  { name: "reply-to-discussion", summary: "Post a reply from the addressed Factory thread", usage: "bb solo-factor reply-to-discussion <delivery-id|--topic topic-id> --file <reply-file> [--title <title>]" },
   { name: "message", summary: "Message an agent or a ticket's thread", usage: "bb solo-factor message <agent|KEY|KEY:stage> <text…>" },
   { name: "broadcast", summary: "Tell every running ticket stage (ship included) at once, e.g. a changed rule; --agents adds the standing agents", usage: "bb solo-factor broadcast <text…> [--agents]" },
   { name: "close", summary: "Standing agent: close one of your own inbox questions once it is settled (same as factory_close_ask)", usage: "bb solo-factor close <entry-id>" },
@@ -68,7 +71,7 @@ interface Parsed {
   flags: Map<string, string[]>;
 }
 
-const BOOLEAN_FLAGS = new Set(["agents", "json", "rereview", "help", "testing", "todo", "approved", "top", "bottom", "dry-run", "all", "untested", "void", "alone", "owner", "clear", "release", "until-release", "off", "invented-packets"]);
+const BOOLEAN_FLAGS = new Set(["agents", "json", "rereview", "help", "testing", "todo", "approved", "top", "bottom", "dry-run", "all", "untested", "void", "alone", "owner", "clear", "release", "until-release", "off", "invented-packets", "new-channel"]);
 
 function parse(argv: string[]): Parsed {
   const positionals: string[] = [];
@@ -112,6 +115,8 @@ export async function runCli(
   engine: FactoryEngine,
   storeScreenshot?: (projectId: string, path: string) => Promise<Attachment>,
   tickets?: TicketHub,
+  postDiscussionReply?: (projectId: string, threadId: string, input: ReturnType<typeof replyToDiscussion.parse>) => string | Promise<string>,
+  startFounderDiscussion?: (projectId: string, threadId: string, input: ReturnType<typeof startDiscussion.parse>) => Promise<string>,
 ): Promise<CliResult> {
   const usage = ["Usage:", ...CLI_COMMANDS.map((command) => `  ${command.usage}`)].join("\n");
   try {
@@ -370,6 +375,35 @@ export async function runCli(
       case "broadcast": {
         const sent = await engine.broadcast(projectId(), ctx.threadId ?? null, rest.join(" "), { agents: flags.has("agents") });
         return ok({ message: sent }, sent);
+      }
+      case "start-discussion": {
+        const file = flag("file");
+        if (!startFounderDiscussion || !file) break;
+        const threadId = thread();
+        const project = projectId();
+        if (!["architect", "mechanic"].some((id) => store.getAgent(project, id).threadId === threadId)) {
+          throw new FactoryError("Only this project’s Architect or Mechanic can start a discussion.");
+        }
+        const images = flags.get("image") ?? [];
+        if (images.length > 10 || (images.length && !storeScreenshot)) throw new FactoryError("Give at most ten discussion images.");
+        const input = startDiscussion.parse({
+          channelId: flag("channel"), title: flag("title"), text: readFileSync(file, "utf8"),
+          threadId: flag("thread"), newChannel: flags.has("new-channel"),
+          attachments: await Promise.all(images.map((path) => storeScreenshot!(project, path))),
+        });
+        const message = await startFounderDiscussion(project, threadId, input);
+        return ok({ message }, message);
+      }
+      case "reply-to-discussion": {
+        const file = flag("file");
+        const [deliveryId] = rest;
+        const topicId = flag("topic");
+        if (!postDiscussionReply || !file || (!deliveryId && !topicId)) break;
+        const threadId = thread();
+        if (!ctx.projectId) throw new FactoryError("This command needs the calling thread’s project.");
+        const input = replyToDiscussion.parse({ deliveryId, topicId, text: readFileSync(file, "utf8"), title: flag("title") });
+        const message = await postDiscussionReply(ctx.projectId, threadId, input);
+        return ok({ message }, message);
       }
       case "message": {
         const [to, ...text] = rest;

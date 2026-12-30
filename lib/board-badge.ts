@@ -43,10 +43,19 @@ export function boardBadgeCss(): string {
   // the label, so each count up to 99 has its own rule. The numbered rules are more specific than "99+".
   rules.push(`${board}[aria-label*=" finished to archive, "]::after { content: "99+"; }`);
   for (let n = 1; n <= 99; n += 1) rules.push(`${board}[aria-label*=" finished to archive, "][aria-label^="Board, ${n} finished to archive, "]::after { content: "${n}"; }`);
-  // bb writes its own count, as "9+" from ten up: hide that text and draw the number in its pill.
-  for (let n = 10; n <= 99; n += 1) {
-    const pills = [`${board}[aria-label$=" ${n} in flight"]`, `${board}[aria-label="Board, ${n} finished to archive"]`].map((button) => `${button} ${BADGE} > span`);
-    rules.push(`${pills.join(", ")} { font-size: 0 !important; }`);
+  // The host truncates numeric badges at 9+. The Factory leaves the exact
+  // count in each accessible label and draws the display number from it.
+  const numericButtons = [board, 'button[aria-label^="Inbox, "][aria-label$=" waiting on you"]', 'button[aria-label^="Conversations, "][aria-label$=" unread discussions"]', 'button[aria-label="Conversations, 1 unread discussion"]'];
+  const numericPills = numericButtons.map((button) => `${button} ${BADGE} > span`);
+  rules.push(`${numericPills.join(", ")} { font-size: 0 !important; }`);
+  rules.push(`:where(${numericButtons.join(", ")}) ${BADGE} > span::after { content: "99+"; font-size: 0.625rem; }`);
+  for (let n = 1; n <= 99; n += 1) {
+    const pills = [
+      `${board}[aria-label$=" ${n} in flight"]`,
+      `${board}[aria-label="Board, ${n} finished to archive"]`,
+      `button[aria-label="Inbox, ${n} waiting on you"]`,
+      `button[aria-label="Conversations, ${n} unread discussion${n === 1 ? "" : "s"}"]`,
+    ].map((button) => `${button} ${BADGE} > span`);
     rules.push(`${pills.map((pill) => `${pill}::after`).join(", ")} { content: "${n}"; font-size: 0.625rem; }`);
   }
   return rules.join("\n");

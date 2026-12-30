@@ -26,6 +26,16 @@ export type UsageScan = z.infer<typeof usageScanSchema>;
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 
+const qaDetailSchema = z.object({
+  day, key: z.string().nullable(), threadId: z.string().nullable(),
+  credits: z.number().nonnegative(), paid: z.number().nonnegative(),
+});
+
+const activitySchema = z.object({
+  day, kind: z.enum(["ticket", "agent", "other"]), key: z.string(), title: z.string(),
+  tokens: z.number().nullable(), credits: z.number().nullable(), paid: z.number().nullable(),
+});
+
 export const performanceSchema = z.object({
   /** ISO time this was put together. */
   readAt: z.string(),
@@ -38,12 +48,13 @@ export const performanceSchema = z.object({
   fixes: z.array(z.object({ day, what: z.string() })).nullable(),
   /** What test runs' AI calls cost in dollars at list price; null when the project has no command for it. */
   qa: z.array(z.object({ day, credits: z.number(), paid: z.number() })).nullable(),
+  activity: z.array(activitySchema).default([]),
   problems: z.array(z.string()),
 });
 export type Performance = z.infer<typeof performanceSchema>;
 
 /** Who a session worked for: a ticket, a standing agent, or neither. */
-type Owner = { kind: "ticket"; key: string } | { kind: "agent" } | null;
+type Owner = { kind: "ticket"; key: string } | { kind: "agent"; key: string } | null;
 
 export interface PerformanceInput {
   scan: UsageScan;
@@ -52,7 +63,10 @@ export interface PerformanceInput {
   /** Ticket keys' prefix (`APP`), to read a key from a branch name; empty when the project has none. */
   keyPrefix: string;
   /** Sessions of the standing agents' threads. */
-  agentSessions: ReadonlySet<string>;
+  agentSessions: ReadonlyMap<string, string>;
+  agentOfThread?: ReadonlyMap<string, string>;
+  agentLabels?: ReadonlyMap<string, string>;
+  qaDetails?: z.infer<typeof qaDetailSchema>[] | null;
   /** bb thread id to the ticket it ran a stage of. */
   ticketOfThread: ReadonlyMap<string, string>;
   tickets: readonly { key: string; title: string; type: string; status: string; closed: string | null; pr: number | null }[];
@@ -85,7 +99,8 @@ export function buildPerformance(input: PerformanceInput): Performance {
   const { scan } = input;
   const sessions = new Map(scan.sessions.flatMap((session) => (session.session === null ? [] : [[session.session, session] as const])));
   const direct = (session: UsageScan["sessions"][number]): Owner => {
-    if (session.session !== null && input.agentSessions.has(session.session)) return { kind: "agent" };
+    const agent = session.session === null ? undefined : input.agentSessions.get(session.session);
+    if (agent !== undefined) return { kind: "agent", key: agent };
     // The checkout is the surest link; a branch name covers work from before the Factory.
     const thread = threadOfFolder(session.cwd);
     const key = (thread === null ? undefined : input.ticketOfThread.get(thread)) ?? (inProject(session.cwd, input.projectFolder) ? keyOfBranch(session.branch, input.keyPrefix) : null);
@@ -105,6 +120,19 @@ export function buildPerformance(input: PerformanceInput): Performance {
   const since = new Map<string, string>();
   const byDay = new Map<string, Performance["tokens"][number]>();
   const byTicket = new Map<string, number>();
+  const activity = new Map<string, z.infer<typeof activitySchema>>();
+  const titles = new Map(input.tickets.map((ticket) => [ticket.key, ticket.title]));
+  const activityOn = (on: string, owner: Owner) => {
+    const kind = owner?.kind ?? "other";
+    const key = owner?.key ?? "unattributed";
+    const id = JSON.stringify([on, kind, key]);
+    const existing = activity.get(id);
+    if (existing !== undefined) return existing;
+    const title = kind === "ticket" ? titles.get(key) ?? key : kind === "agent" ? input.agentLabels?.get(key) ?? key : "Unattributed";
+    const row: z.infer<typeof activitySchema> = { day: on, kind, key, title, tokens: null, credits: input.qaDetails == null ? null : 0, paid: input.qaDetails == null ? null : 0 };
+    activity.set(id, row);
+    return row;
+  };
   for (const session of scan.sessions) {
     const owner = ownerOf(session);
     if (owner === null && !inProject(session.cwd, input.projectFolder)) continue;
@@ -114,10 +142,20 @@ export function buildPerformance(input: PerformanceInput): Performance {
       if (on < (since.get(session.provider) ?? "9999")) since.set(session.provider, on);
       const row = byDay.get(on) ?? { day: on, tickets: 0, agents: 0, other: 0, cached: 0 };
       row[owner === null ? "other" : owner.kind === "ticket" ? "tickets" : "agents"] += total;
+      const own = activityOn(on, owner);
+      own.tokens = (own.tokens ?? 0) + total;
       row.cached += cached;
       byDay.set(on, row);
       if (owner?.kind === "ticket") byTicket.set(owner.key, (byTicket.get(owner.key) ?? 0) + total);
     }
+  }
+  for (const detail of input.qaDetails ?? []) {
+    const key = detail.key ?? (detail.threadId === null ? undefined : input.ticketOfThread.get(detail.threadId));
+    const agent = detail.threadId === null ? undefined : input.agentOfThread?.get(detail.threadId);
+    const owner: Owner = key !== undefined ? { kind: "ticket", key } : agent === undefined ? null : { kind: "agent", key: agent };
+    const own = activityOn(detail.day, owner);
+    own.credits = (own.credits ?? 0) + detail.credits;
+    own.paid = (own.paid ?? 0) + detail.paid;
   }
   const tokens = [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day));
   const merged = input.tickets
@@ -132,6 +170,7 @@ export function buildPerformance(input: PerformanceInput): Performance {
     merged,
     fixes: input.fixes === null ? null : [...input.fixes].sort((a, b) => a.day.localeCompare(b.day)),
     qa: input.qa,
+    activity: [...activity.values()],
     problems: [...(input.problems ?? [])],
   };
 }
@@ -150,6 +189,38 @@ export function parseQaSpend(output: string): NonNullable<Performance["qa"]> {
     const match = /^(\d{4}-\d{2}-\d{2})\t(\d+(?:\.\d+)?)\t(\d+(?:\.\d+)?)$/.exec(line.trimEnd());
     return match === null ? [] : [{ day: match[1]!, credits: Number(match[2]), paid: Number(match[3]) }];
   });
+}
+
+/** Detailed rows accompany the legacy daily totals when the project supports attribution. */
+export function parseQaDetails(output: string): z.infer<typeof qaDetailSchema>[] | null {
+  const lines = output.split("\n");
+  if (!lines.includes("qa-details-v1")) return null;
+  return lines.flatMap((line) => {
+    if (!line.startsWith("qa-detail\t")) return [];
+    const parsed = qaDetailSchema.safeParse(JSON.parse(line.slice("qa-detail\t".length)));
+    if (!parsed.success) throw new Error("Invalid QA detail row");
+    return [parsed.data];
+  });
+}
+
+export function activityFor(page: Performance, start: string, period: Period, sort: "qa" | "tokens") {
+  const byOwner = new Map<string, Performance["activity"][number]>();
+  for (const row of page.activity) {
+    if (periodStart(row.day, period) !== start) continue;
+    const id = JSON.stringify([row.kind, row.key]);
+    const total = byOwner.get(id);
+    if (!total) {
+      byOwner.set(id, { ...row });
+      continue;
+    }
+    for (const field of ["tokens", "credits", "paid"] as const) {
+      if (row[field] !== null) total[field] = (total[field] ?? 0) + row[field];
+    }
+  }
+  const spend = (row: Performance["activity"][number]) => (row.credits ?? 0) + (row.paid ?? 0);
+  return [...byOwner.values()].sort((a, b) =>
+    (sort === "qa" ? spend(b) - spend(a) || (b.tokens ?? -1) - (a.tokens ?? -1) : (b.tokens ?? -1) - (a.tokens ?? -1) || spend(b) - spend(a))
+    || a.title.localeCompare(b.title));
 }
 
 // ----- periods, shared by the page and its tests

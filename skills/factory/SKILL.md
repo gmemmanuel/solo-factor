@@ -174,3 +174,13 @@ area they touch.
 
 Pipelines choose where a ticket starts. `bb solo-factor config` lists them; a
 ticket that already has a reviewed plan does not need the planning stages.
+
+## Founder discussions
+
+The founder talks to you on the Conversations page. When a message carries a
+discussion delivery ID, or an Inbox answer ID, post your full answer with
+`factory_reply_to_discussion`. An Inbox answer ID opens its follow-up
+discussion on your first reply. If the tool is unavailable, use
+`bb solo-factor reply-to-discussion <id> --file <reply-file>` from the
+addressed thread. If posting fails, tell the founder in the current turn. Keep
+agent-to-agent exchanges private, and use the Inbox for decisions and actions.

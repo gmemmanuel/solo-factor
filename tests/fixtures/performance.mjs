@@ -12,6 +12,12 @@ if (process.argv[2] === "--fixes") {
   for (const [days, what] of [[2, "ada race date"], [9, "ben week"], [30, "cleo profile note"]]) console.log(`${local(back(days))}\t${what}`);
 } else if (process.argv[2] === "--qa") {
   for (let days = 40; days >= 0; days--) console.log(`${local(back(days))}\t1.25\t${days % 2 === 0 ? 3 : 2}`);
+  if (process.env.FACTORY_QA_SPEND_DETAILS === "1") {
+    console.log("qa-details-v1");
+    for (let days = 40; days >= 0; days--) {
+      console.log(`qa-detail\t${JSON.stringify({ day: local(back(days)), key: "PERF-1", threadId: null, credits: 1.25, paid: days % 2 === 0 ? 3 : 2 })}`);
+    }
+  }
 } else {
   const [home, tickets, folder] = process.argv.slice(2);
   for (const dir of [home, tickets]) rmSync(dir, { recursive: true, force: true });

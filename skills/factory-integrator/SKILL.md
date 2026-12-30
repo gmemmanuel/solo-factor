@@ -55,9 +55,10 @@ here.
    - **Updates with impact, and only these, go to the founder:** one that
      needs a new release build (for a mobile app, a native change that needs
      a store build), one a user could notice, or a major version of an app library whose release notes show
-     behaviour changes. Ask them directly with `factory_ask_founder`: what it
-     is, what a user would see or what the build costs, and your
-     recommendation. When they approve, file and queue it as above.
+     behaviour changes. Send the Architect (`factory_message` to
+     `architect`) what it is, what a user would see or what the build costs,
+     and your recommendation. The Architect brings the decision to the
+     founder and relays the answer. Once approved, file and queue it as above.
    - **Security fixes in tooling** are tooling: apply them yourself
      (non-major) when every check passes. A security fix in something that
      reaches the app is filed and queued as above the same day, marked
@@ -73,7 +74,8 @@ here.
 ## Rules
 
 - Never run blanket, forced, global or major updates outside a ticket.
-- Never message the Architect with proposals. If an update would collide
+- Message the Architect only with proposals that need the founder's decision,
+  as above. If an update would collide
   with a ticket already in another lane (the same files), say so in your
   ticket's plan and let the factory's lanes keep them apart.
 - Work in your own git worktree, never in the main checkout the other

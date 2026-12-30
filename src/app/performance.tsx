@@ -4,7 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../../server";
-import { mergedType, periodStart, periodsUpTo, previousPeriod, TYPE_ORDER, type MergedType, type Performance, type Period } from "../factory/performance";
+import { activityFor, mergedType, periodStart, periodsUpTo, previousPeriod, TYPE_ORDER, type MergedType, type Performance, type Period } from "../factory/performance";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -82,7 +83,7 @@ export function axisTop(max: number): number {
   return ([1, 1.2, 1.6, 2, 3, 4, 6, 8, 10].find((step) => step * power >= max) ?? 10) * power;
 }
 
-function Chart({ id, title, about, series, columns, period, today, read, controls }: {
+function Chart({ id, title, about, series, columns, period, today, read, controls, onSelect }: {
   id: string;
   title: string;
   about: string;
@@ -92,12 +93,14 @@ function Chart({ id, title, about, series, columns, period, today, read, control
   today: string;
   read: (value: number) => string;
   controls?: ReactNode;
+  onSelect?: (start: string) => void;
 }) {
   const [active, setActive] = useState<number | null>(null);
   const totals = columns.map((column) => series.reduce((sum, one) => sum + (column.values[one.id] ?? 0), 0));
   const top = axisTop(Math.max(0, ...totals));
   const current = periodStart(today, period);
-  const shown = active === null ? null : columns[active]!;
+  const shown = active === null ? null : columns[active] ?? null;
+  const Bar = onSelect === undefined ? "div" : "button";
   // A label per column where they fit; daily columns take every third, counted back from today.
   const labelled = (index: number) => period !== "day" || (columns.length - 1 - index) % 3 === 0;
   return (
@@ -131,16 +134,18 @@ function Chart({ id, title, about, series, columns, period, today, read, control
               const filled = series.filter((one) => (column.values[one.id] ?? 0) > 0);
               const name = periodName(column.start, period);
               return (
-                <div
+                <Bar
                   key={column.start}
-                  role="img"
+                  type={onSelect === undefined ? undefined : "button"}
+                  role={onSelect === undefined ? "img" : undefined}
+                  aria-haspopup={onSelect === undefined ? undefined : "dialog"}
                   tabIndex={0}
                   aria-label={`${name}: ${column.missing ?? (filled.map((one) => `${one.label} ${read(column.values[one.id]!)}`).join(", ") || "none")}`}
-                  className={cn("relative flex h-full min-w-0 flex-1 flex-col-reverse items-center gap-0.5 rounded-sm outline-none", active === index && "bg-muted/60")}
+                  className={cn("relative flex h-full min-w-0 flex-1 flex-col-reverse items-center gap-0.5 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring", active === index && "bg-muted/60")}
                   onMouseEnter={() => setActive(index)}
                   onFocus={() => setActive(index)}
                   onBlur={() => setActive(null)}
-                  onClick={() => setActive(index)}
+                  onClick={() => { setActive(index); onSelect?.(column.start); }}
                   data-testid={`performance-${id}-column`}
                   data-start={column.start}
                   data-total={totals[index]}
@@ -152,7 +157,7 @@ function Chart({ id, title, about, series, columns, period, today, read, control
                       style={{ height: `max(1px, calc(${(column.values[one.id]! / top) * 100}% - ${place === 0 ? 0 : 2}px))` }}
                     />
                   ))}
-                </div>
+                </Bar>
               );
             })}
           </div>
@@ -366,6 +371,45 @@ const PROVIDER: Record<string, string> = { codex: "Codex", claude: "Claude" };
 const PERIODS: { id: Period; label: string }[] = [{ id: "day", label: "Day" }, { id: "week", label: "Week" }, { id: "month", label: "Month" }];
 const SPAN: Record<Period, string> = { day: "last 21 days", week: "last 12 weeks", month: "last 12 months" };
 
+function SpendDetails({ page, selection, close }: { page: Performance; selection: { start: string; period: Period }; close: () => void }) {
+  const [sort, setSort] = useState<"qa" | "tokens">("qa");
+  const rows = activityFor(page, selection.start, selection.period, sort);
+  const dollar = (value: number | null) => value === null ? "–" : money(value);
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open) close(); }}>
+      <DialogContent className="max-h-[85dvh] overflow-y-auto sm:w-[calc(100%-1.5rem)] sm:max-w-3xl" data-testid="performance-spend-details">
+        <DialogHeader>
+          <DialogTitle>{periodName(selection.start, selection.period)}</DialogTitle>
+          <DialogDescription>Ticket and standing agent activity. QA costs are estimates at list prices.</DialogDescription>
+        </DialogHeader>
+        <Choice label="Sort by" value={sort} options={[{ id: "qa", label: "Dev QA spend" }, { id: "tokens", label: "Tokens spent" }]} onChange={setSort} testId="performance-spend-sort" />
+        {rows.length === 0 ? <p className="text-sm text-muted-foreground">No usage recorded for this period.</p> : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs sm:text-sm">
+              <thead className="text-xs text-muted-foreground"><tr>
+                <th className="py-2 pr-3">Ticket or agent</th>
+                <th className="px-1 py-2 text-right sm:px-2">Claude credits</th>
+                <th className="px-1 py-2 text-right sm:px-2">Everything else</th>
+                <th className="py-2 pl-1 text-right sm:pl-2">Agent tokens</th>
+              </tr></thead>
+              <tbody>{rows.map((row) => (
+                <tr className="border-t border-border" key={JSON.stringify([row.kind, row.key])} data-owner={row.key}>
+                  <th scope="row" className="py-2 pr-3 font-medium">
+                    {row.kind === "ticket" && row.key !== row.title ? <span className="mr-2 text-xs text-muted-foreground">{row.key} </span> : null}{row.title}
+                  </th>
+                  <td className="px-1 py-2 text-right tabular-nums sm:px-2">{dollar(row.credits)}</td>
+                  <td className="px-1 py-2 text-right tabular-nums sm:px-2">{dollar(row.paid)}</td>
+                  <td className="py-2 pl-1 text-right tabular-nums sm:pl-2">{row.tokens === null ? "–" : row.tokens.toLocaleString("en-US")}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function PerformanceView({ rpc, projectId, error, picker }: { rpc: Rpc; projectId: string | null; error: string | null; picker: ReactNode }) {
   const [page, setPage] = useState<Performance | null>(null);
   const [reading, setReading] = useState(false);
@@ -373,6 +417,8 @@ export function PerformanceView({ rpc, projectId, error, picker }: { rpc: Rpc; p
   const [failure, setFailure] = useState<string | null>(null);
   const [period, setPeriod] = useState<Period>("week");
   const [size, setSize] = useState<"count" | "tokens">("count");
+  const [selection, setSelection] = useState<{ start: string; period: Period } | null>(null);
+  const selectSpend = (start: string) => setSelection({ start, period });
   const latest = useRef(0);
   const refresh = useCallback(async () => {
     if (projectId === null) return;
@@ -425,6 +471,7 @@ export function PerformanceView({ rpc, projectId, error, picker }: { rpc: Rpc; p
             {reading ? "Refreshing…" : "Refresh"}
           </Button>
         </div>
+        {page !== null && selection !== null ? <SpendDetails page={page} selection={selection} close={() => setSelection(null)} /> : null}
         {problem === null ? null : <p role="alert" className="text-sm text-destructive">{problem}</p>}
         {reading && page === null ? (
           <p className="text-sm text-muted-foreground" data-testid="performance-reading">
@@ -458,11 +505,11 @@ export function PerformanceView({ rpc, projectId, error, picker }: { rpc: Rpc; p
                   />
                 </div>
                 <div className="@container grid min-w-0">
-                  <Chart id="tokens" title="Tokens spent" about={`By who spent them, ${SPAN[period]}`} series={SPENDERS} columns={columns.tokens} period={period} today={page.today} read={compact} />
+                  <Chart id="tokens" title="Tokens spent" about={`By who spent them, ${SPAN[period]}`} series={SPENDERS} columns={columns.tokens} period={period} today={page.today} read={compact} onSelect={selectSpend} />
                 </div>
                 {columns.qa === null ? null : (
                   <div className={cn("@container grid min-w-0", columns.fixes === null && "self-start")}>
-                    <Chart id="qa" title="Dev QA spend" about={`AI calls made by test runs, at list prices, ${SPAN[period]}`} series={FUNDS} columns={columns.qa} period={period} today={page.today} read={money} />
+                    <Chart id="qa" title="Dev QA spend" about={`AI calls made by test runs, at list prices, ${SPAN[period]}`} series={FUNDS} columns={columns.qa} period={period} today={page.today} read={money} onSelect={selectSpend} />
                   </div>
                 )}
                 {columns.fixes === null ? null : (

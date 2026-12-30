@@ -3,7 +3,8 @@
 // so a bad row fails loudly instead of steering the pipeline.
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { DEFAULT_CONFIG } from "./defaults.js";
+import { conversationMigrations } from "./conversations.js";
+import { DEFAULT_CONFIG, withAdviser } from "./defaults.js";
 import {
   agentStateSchema,
   configSchema,
@@ -66,6 +67,7 @@ const MIGRATIONS = [
      key TEXT PRIMARY KEY,
      until INTEGER NOT NULL
    )`,
+  ...conversationMigrations,
 ];
 
 export interface QuotaWait {
@@ -118,7 +120,7 @@ export class FactoryStore {
     const row = this.db
       .prepare(`SELECT data FROM configs WHERE project_id = ?`)
       .get(projectId) as { data: string } | undefined;
-    if (row === undefined) return structuredClone(DEFAULT_CONFIG);
+    if (row === undefined) return withAdviser(structuredClone(DEFAULT_CONFIG));
     const raw = JSON.parse(row.data) as Record<string, unknown>;
     // The fixed six running stages are retired: a config saved before
     // memory admission existed moves to the backstop; a cap set since is kept.
@@ -397,6 +399,7 @@ function withNewDefaults(saved: Config): Config {
   const renamedAgents: Record<string, [readonly string[], string]> = {
     architect: [["Planner / strategist", "CTO"], "Architect"],
     observer: [["Watch"], "Observer"],
+    cleaner: [["Cleaner"], "Compute Wizard"],
     "mechanic": [["Harness improver"], "Mechanic"],
   };
   const relabel = <T extends { label: string }>(entries: Record<string, T>): Record<string, T> =>
@@ -422,7 +425,7 @@ function withNewDefaults(saved: Config): Config {
       },
     };
   }
-  // The Cleaner, added 22 November: keeps the founder's computer healthy.
+  // The Compute Wizard, added 22 November: keeps the founder's computer healthy.
   if (config.agents.cleaner === undefined && config.roles.cleaner === undefined) {
     const sibling = config.agents.architect;
     config = {
@@ -515,7 +518,7 @@ function withNewDefaults(saved: Config): Config {
       stages: { ...config.stages, build: { ...builder, tierRoles: { ...builder.tierRoles, "ui:1": "ui-build", "ui:2": "ui-build-tier-2" } } },
     };
   }
-  return config;
+  return withAdviser(config);
 }
 
 /** Cross-field rules zod cannot express: every reference must resolve. */

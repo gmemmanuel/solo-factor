@@ -5,6 +5,25 @@
 // with its own skills points a stage at them with `bb solo-factor stage`.
 import type { Config } from "./model.js";
 
+/**
+ * The Adviser joins every configuration, saved ones included. It starts on
+ * demand and copies the code reviewer's model until its own role is set.
+ */
+export function withAdviser(config: Config): Config {
+  const roles = { ...config.roles };
+  const agents = { ...config.agents };
+  const template = roles["code-review"] ?? roles.architect ?? DEFAULT_CONFIG.roles["code-review"]!;
+  roles.adviser ??= { ...template, label: "Adviser", permissionMode: "accept-edits" };
+  const sibling = agents.architect?.memoryPath ?? DEFAULT_CONFIG.agents.architect!.memoryPath;
+  agents.adviser ??= {
+    label: "Adviser",
+    role: "adviser",
+    skill: "factory-adviser",
+    memoryPath: sibling === DEFAULT_CONFIG.agents.architect!.memoryPath ? "docs/agents/adviser/MEMORY.md" : sibling.replace(/[^/]*$/u, "Adviser memory.md"),
+  };
+  return { ...config, roles, agents };
+}
+
 export const DEFAULT_CONFIG: Config = {
   roles: {
     architect: {
@@ -152,7 +171,7 @@ export const DEFAULT_CONFIG: Config = {
       useModel2: false,
     },
     cleaner: {
-      label: "Cleaner",
+      label: "Compute Wizard",
       providerId: "",
       model: "",
       reasoningLevel: "",
@@ -296,7 +315,7 @@ export const DEFAULT_CONFIG: Config = {
       memoryPath: "docs/agents/mechanic/MEMORY.md",
     },
     cleaner: {
-      label: "Cleaner",
+      label: "Compute Wizard",
       role: "cleaner",
       skill: "factory-cleaner",
       memoryPath: "docs/agents/cleaner/MEMORY.md",

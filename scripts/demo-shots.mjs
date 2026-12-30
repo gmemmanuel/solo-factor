@@ -4,7 +4,7 @@
 // tickets are sample data (the same story as docs/index.html).
 //
 //   node scripts/live-check.mjs --keep     # leaves a throwaway bb at :38990
-//   node scripts/demo-shots.mjs            # reseeds it and writes docs/assets/screen-inbox.png, screen-board.png and screen-backlog.png
+//   node scripts/demo-shots.mjs            # reseeds it and writes docs/assets/screen-inbox.png, screen-conversations.png, screen-board.png and screen-backlog.png
 //   kill -- -<pid printed by the live check>
 //
 // Like the live check, this never touches your real bb and uses the free echo model.
@@ -167,6 +167,25 @@ await open("factory-lanes");
 await page.screenshot({ path: join(out, "screen-board.png") });
 await open("factory-backlog");
 await page.screenshot({ path: join(out, "screen-backlog.png") });
+
+// Conversations: two topics the Architect opened, one with an exchange.
+const note = join(work, "demo-discussion.md");
+const start = (channel, title, text) => {
+  writeFileSync(note, text);
+  return /Topic ID ([a-f0-9-]+)/.exec(fx(["start-discussion", "--channel", channel, "--new-channel", "--title", title, "--file", note], architect))?.[1];
+};
+start("Improving the Factory", "Reviews are waiting on the staging slot", "Two reviews waited 20 minutes for staging yesterday. I can give the longest-waiting ticket the next turn. Want me to plan it?");
+start("Checkout", "Should gift cards work with coupons?", "Most stores let a gift card pay for an order that already has a coupon, because the card is money, not a discount.");
+const topic = start("Checkout", "Guest checkout: what do we ask for?", "Today 4 in 10 shoppers leave at the account step. I looked at three stores close to ours: all of them ask only for an email and an address, and offer the account **after** the order is placed.\n\nI would do the same. What worries you about it?");
+await open(`factory-conversations/discussion/${topic}/${project}`);
+await page.getByRole("textbox", { name: "Message", exact: true }).fill("Returns. How does a guest find their order again?");
+await page.getByRole("button", { name: "Send message", exact: true }).click();
+const deliveryId = await until(() => [...bb(["thread", "log", architect, "--all"]).matchAll(/deliveryId ([a-f0-9-]{36})/g)].at(-1)?.[1]);
+writeFileSync(note, "By the link in their receipt email, with no password. If they lose the email, order number plus postcode opens it.\n\nThat makes it one ticket: guest checkout with an order link. I can plan it today. :+1:");
+fx(["reply-to-discussion", deliveryId, "--file", note], architect);
+await page.getByText("By the link in their receipt email", { exact: false }).last().waitFor();
+await sleep(1000);
+await page.screenshot({ path: join(out, "screen-conversations.png") });
 await browser.close();
 writeFileSync(join(work, "demo-seeded"), new Date().toISOString());
-console.log("Wrote docs/assets/screen-inbox.png, screen-board.png and screen-backlog.png");
+console.log("Wrote docs/assets/screen-inbox.png, screen-conversations.png, screen-board.png and screen-backlog.png");

@@ -1,8 +1,22 @@
 import { describe, expect, it } from "vitest";
 
-import { dockerQuitHold, lookAtTestDb, memoryByCheckout, parseCwds, parseEtime, parseRss, parseSwap, testDbUnused, type TestDbIdle } from "../src/factory/machine";
+import { busiestProcesses, cpuBusyPercent, dockerQuitHold, lookAtTestDb, memoryByCheckout, parseCwds, parseEtime, parseRss, parseSwap, testDbUnused, type TestDbIdle } from "../src/factory/machine";
 
 describe("machine meter parsers", () => {
+  it("measures normalized host CPU across a sample and refuses reset counters", () => {
+    expect(cpuBusyPercent({ total: 1000, idle: 800 }, { total: 1200, idle: 950 })).toBe(25);
+    expect(cpuBusyPercent({ total: 1000, idle: 800 }, { total: 500, idle: 100 })).toBeNull();
+    expect(cpuBusyPercent({ total: 1000, idle: 800 }, { total: 1000, idle: 800 })).toBeNull();
+  });
+
+  it("shows the three busiest processes with just the executable names", () => {
+    expect(busiestProcesses("12 126 150.5 /Applications/Test Browser\n10 100 7.4 /usr/sbin/foo\n4 12 17.0 bar\n8 250 5 node\n9 35 0.0 idle")).toEqual([
+      { name: "Test Browser", percent: 150.5 },
+      { name: "bar", percent: 17 },
+      { name: "foo", percent: 7.4 },
+    ]);
+  });
+
   it("reads swap from sysctl", () => {
     expect(parseSwap("total = 2048.00M  used = 1536.00M  free = 512.00M  (encrypted)")).toEqual({ totalGb: 2, usedGb: 1.5 });
     expect(parseSwap("")).toBeNull();

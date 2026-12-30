@@ -27,6 +27,9 @@ describe("Board badge", () => {
     const css = boardBadgeCss();
     expect(css).toContain('[aria-label$=" 11 in flight"] [data-nav-rail-badge="count"] > span::after');
     expect(css).toContain('[aria-label="Board, 11 finished to archive"] [data-nav-rail-badge="count"] > span::after');
-    expect(css).not.toContain('" 9 in flight"');
+    expect(css).toContain('[aria-label="Inbox, 42 waiting on you"] [data-nav-rail-badge="count"] > span::after');
+    expect(css).toContain('[aria-label="Conversations, 99 unread discussions"] [data-nav-rail-badge="count"] > span::after');
+    expect(css).toContain('content: "99+"');
+    expect(css).not.toContain('[aria-label^="Agents,');
   });
 });

@@ -1,6 +1,6 @@
 ---
 name: factory-contacts
-description: How any thread in a project with a factory reaches its standing agents (Architect, Observer, Deployer, Integrator, Mechanic, Cleaner) and asks about tickets. Use when the founder asks you to talk to, ask, tell or hand something to one of those agents, or to find out what the factory is doing.
+description: How any thread in a project with a factory reaches its standing agents (Architect, Observer, Deployer, Integrator, Mechanic, Compute Wizard, Adviser) and asks about tickets. Use when the founder asks you to talk to, ask, tell or hand something to one of those agents, or to find out what the factory is doing.
 ---
 
 # Reaching the factory's agents
@@ -18,7 +18,8 @@ you can talk to them.
 | Deployer | `deployer` | releases to testers |
 | Integrator | `integrator` | dependencies, SDKs and tool updates |
 | Mechanic | `mechanic` | the factory itself, skills and checks |
-| Cleaner | `cleaner` | disk space, memory and the computer |
+| Compute Wizard | `cleaner` | the computer: load, memory and disk space |
+| Adviser | `adviser` | research, strategy and design advice |
 
 A ticket's own threads are addressed `APP-123` (its issue owner) or
 `APP-123:build` (a stage).

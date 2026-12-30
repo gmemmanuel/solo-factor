@@ -109,6 +109,36 @@ Honest notes from generalizing this out of one project:
   one decision-maker. A team needs routing this does not have.
 - **Assumes git worktrees and pull requests.**
 
+## Optional extras
+
+**Group the Board by product area.** A ticket's `project` field is its area.
+Once an open ticket has one, the Board groups by area, with a "Group by" menu
+to switch back to scheduling lanes, where queue order is changed.
+
+**Wake the Compute Wizard on sustained load.** `scripts/compute-pressure-watch.mjs`
+takes one CPU reading per run and prompts the Compute Wizard only after about
+15 minutes of heavy load, at most every 90 minutes. It never stops a process.
+Run it every five minutes on the computer that runs bb (macOS), from your
+factory clone:
+
+```sh
+bb automation create --project <id> --name "Compute pressure" \
+  --cron "*/5 * * * *" --timezone <your timezone> \
+  --script-file scripts/compute-pressure-watch.mjs --interpreter node
+```
+
+**See who spent the test budget.** Clicking a bar on either spend chart on the
+Performance page lists that period's tickets and standing agents. Agent tokens
+need no setup. For test-run costs, have your `--qa-spend-command` also print,
+when `FACTORY_QA_SPEND_DETAILS=1` is set, a line `qa-details-v1` followed by one
+line per ticket or thread and day: `qa-detail`, a tab, then JSON such as
+`{"day":"2026-01-31","key":"APP-12","threadId":null,"credits":0.4,"paid":0}`.
+
+**Message your Architect from Claude.** `integrations/architect-mcp/` is a small
+connector you host on your own Cloudflare account. Claude can send your
+Architect a message; it cannot read anything back. Nothing is installed or
+deployed unless you do it: see its [README](../integrations/architect-mcp/README.md).
+
 ## Taking updates from upstream
 
 Your clone is a fork. Add the original as `upstream`, and pull on a branch:

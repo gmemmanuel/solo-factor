@@ -170,7 +170,7 @@ Skip any the repository already answered.
 4. **What agents may do unasked** in dev, and what is off limits.
 5. **Which standing agents to turn on now.** Recommend Architect and
    Mechanic today; Observer once there are real users or real traffic to
-   read; Deployer when there is a runbook; Integrator and Cleaner later.
+   read; Deployer when there is a runbook; Integrator and Compute Wizard later.
 6. **How much runs at once.** The factory starts every ticket whose waits
    are clear while the machine has memory free (20% by default), up to a
    cap on working stages (16). Recommend starting with a cap of 3 or 4

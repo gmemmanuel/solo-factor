@@ -15,6 +15,7 @@ Read [AGENTS.md](AGENTS.md) first; it is the working agreement for people and ag
 ```sh
 npm run verify
 node scripts/live-check.mjs
+LIVE_CONVERSATIONS_ONLY=1 node scripts/live-check.mjs   # when you touch Conversations or the Inbox
 ```
 
 Add a `docs/WORKLOG.md` entry, and record anything non-obvious in `LEARNINGS.md`.

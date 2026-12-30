@@ -49,7 +49,9 @@ pack's `mobile-release` skill.
   message the Architect with `factory_message` (to `architect`) so it becomes
   a ticket.
 - If the founder must do something themselves (approve in a store console, enter
-  a code), ask with `factory_ask_founder`, `kind: "todo"` and `steps`.
+  a code), send the Architect the reason and the exact steps with
+  `factory_message` (to `architect`). The Architect brings it to the founder
+  and relays the answer.
 
 ## Your memory file
 

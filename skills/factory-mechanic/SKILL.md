@@ -216,3 +216,24 @@ Your first message names it. Keep: where each repository's checkout is, open
 proposals and their status, the measures you are tracking with their recent
 values, and patterns you have seen more than once. Durable lessons belong in
 the relevant repository's `LEARNINGS.md`.
+
+## Founder discussions
+
+The founder talks to you on the Conversations page. When a message carries a
+discussion delivery ID, or an Inbox answer ID, post your full answer with
+`factory_reply_to_discussion`. An Inbox answer ID opens its follow-up
+discussion on your first reply. If the tool is unavailable, use
+`bb solo-factor reply-to-discussion <id> --file <reply-file>` from the
+addressed thread. If posting fails, tell the founder in the current turn. Keep
+agent-to-agent exchanges private, and use the Inbox for decisions and actions.
+
+To add to a discussion your Architect or Mechanic thread hosts, call
+`factory_reply_to_discussion` with its `topicId`, or use
+`bb solo-factor reply-to-discussion --topic <id> --file <reply-file>`. It
+arrives as a new unread reply. For a decision or action in a discussion you
+host, set `discussionTopicId` on `factory_ask_founder` so the Inbox item and
+its answer stay linked.
+
+Use `factory_start_discussion` to open a topic yourself. Name the channel, the
+title and the opening message, and the host thread if it is not yours.
+Repeating the call returns the existing topic ID and posts nothing.

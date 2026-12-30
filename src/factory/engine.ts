@@ -256,28 +256,54 @@ export const BACKGROUND_QUEUE_LIMIT_MS = 3 * 3600_000;
  * named by FACTORY_QUEUE_EVENTS. Nested waits count once. Tonight's overdue
  * notices were nearly all commands queued for the dev QA turn or the local
  * check gate, not stuck.
+ *
+ * A line may end with `[pid N]`, the process that waits. Each process's wait
+ * ends with its own `admitted`, or, when it died in line, at the next event
+ * from another process; with no later event nothing is known to be queued. Before
+ * this, a dead waiter read as waiting for good.
  */
-export function queueTime(events: string, now: number): { totalMs: number; currentMs: number; reason: string | null } {
-  let totalMs = 0;
-  let since: number | null = null;
-  let reason: string | null = null;
-  for (const line of events.split("\n")) {
-    const match = /^(queued|admitted)\s+(\d+)(?:\s+(.*))?$/.exec(line.trim());
-    if (match === null) continue;
-    const at = Math.min(Number(match[2]), now);
-    if (match[1] === "queued") {
-      if (since === null) {
-        since = at;
-        reason = match[3]?.trim() || null;
-      }
-    } else if (since !== null) {
-      totalMs += Math.max(0, at - since);
-      since = null;
-      reason = null;
+export function queueTime(events: string, now: number, alive: (pid: number) => boolean = processAlive): { totalMs: number; currentMs: number; reason: string | null } {
+  const lines = events.split("\n").flatMap((line) => {
+    const match = /^(queued|admitted)\s+(\d+)(?:\s+(.*?))??(?:\s*\[pid (\d+)\])?$/.exec(line.trim());
+    return match === null ? [] : [{ kind: match[1]!, at: Math.min(Number(match[2]), now), reason: match[3]?.trim() || null, pid: match[4] === undefined ? null : Number(match[4]) }];
+  });
+  const waits: { from: number; to: number; open: boolean; reason: string | null }[] = [];
+  const open = new Map<number | null, { from: number; index: number; reason: string | null }>();
+  lines.forEach((line, index) => {
+    const wait = open.get(line.pid);
+    if (line.kind === "queued") {
+      if (wait === undefined) open.set(line.pid, { from: line.at, index, reason: line.reason });
+    } else if (wait !== undefined) {
+      waits.push({ from: wait.from, to: line.at, open: false, reason: wait.reason });
+      open.delete(line.pid);
+    }
+  });
+  for (const [pid, wait] of open) {
+    if (pid === null || alive(pid)) waits.push({ from: wait.from, to: now, open: true, reason: wait.reason });
+    else {
+      const next = lines.find((line, index) => index > wait.index && line.pid !== pid);
+      if (next !== undefined) waits.push({ from: wait.from, to: next.at, open: false, reason: wait.reason });
     }
   }
-  const currentMs = since === null ? 0 : Math.max(0, now - since);
-  return { totalMs: totalMs + currentMs, currentMs, reason };
+  waits.sort((a, b) => a.from - b.from);
+  let totalMs = 0;
+  let covered = -Infinity;
+  for (const wait of waits) {
+    totalMs += Math.max(0, wait.to - Math.max(wait.from, covered));
+    covered = Math.max(covered, wait.to);
+  }
+  const current = waits.find((wait) => wait.open);
+  return { totalMs, currentMs: current === undefined ? 0 : Math.max(0, now - current.from), reason: current?.reason ?? null };
+}
+
+/** Whether a process on this machine is still running; one we may not signal counts as running. */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
 /** Ticket priorities, most urgent first; a ticket without one counts as normal. */
@@ -1482,7 +1508,7 @@ export class FactoryEngine {
     return held;
   }
 
-  private async runStage(item: Item, config: Config, handover = ""): Promise<Item> {
+  private async runStage(item: Item, config: Config, handover = "", retiredThreads: string[] = []): Promise<Item> {
     const stageId = config.pipelines[item.pipeline]?.[item.stageIndex];
     const stage = stageId === undefined ? undefined : config.stages[stageId];
     const configured = stage === undefined || stageId === undefined ? undefined : stageRole(config, stageId, stage, item);
@@ -1534,7 +1560,7 @@ export class FactoryEngine {
         projectId: item.projectId,
       });
       if (workspace === null) this.effects.nameWorkspaceOf(threadId, item.key);
-      return this.store.saveItem({
+      const started = this.store.saveItem({
         ...item,
         status: "running",
         nudged: false, stallOwnerSent: false, waitingNote: null, waitingSince: null, background: null, pr: null, resumePending: false, pausedThread: null, pausedCommand: null,
@@ -1543,6 +1569,15 @@ export class FactoryEngine {
         threads: { ...item.threads, [stageId]: threadId },
         ownerBriefed: item.ownerBriefed || (stage.owner && stage.review),
       });
+      if (previous !== undefined) retiredThreads = [...retiredThreads, previous];
+      for (const oldThread of new Set(retiredThreads)) {
+        if (oldThread === threadId) continue;
+        await this.effects.send(
+          oldThread,
+          `Your stage assignment for ${item.key} has been retired. The current stage is ${stage.label} in @thread:${threadId}. End this turn and leave stage work and reports to that thread.`,
+        ).catch((error) => this.effects.log(`${item.key}: could not notify the replaced thread: ${messageOf(error)}`));
+      }
+      return started;
     } catch (error) {
       return this.fail(item, `Could not start ${stage.label}: ${messageOf(error)}`, null);
     }
@@ -1614,6 +1649,7 @@ export class FactoryEngine {
             ? "This ticket came back to this stage for the work above. The earlier thread for it is closed; read what it left on the branch and in the plan, then do the work."
             : "The previous thread for this stage stopped working (its session is gone). Start this stage again from the branch's current state; read what the earlier thread left on the branch and in the plan.",
         ].filter((part) => part !== "").join("\n\n"),
+        [...replaced],
       );
       this.effects.log(`${item.key}: ${config.stages[stageId]?.label ?? stageId} restarted in a fresh thread.`);
       this.effects.changed();
@@ -2225,7 +2261,8 @@ export class FactoryEngine {
         if (closed.length === 0 && waited < staleWaitMs(item.waitingNote)) continue;
         const stageId = currentStageId(this.store, item);
         const threadId = stageId === undefined ? undefined : item.threads[stageId];
-        if (threadId === undefined || this.store.getQuotaWait(threadId) !== undefined) continue;
+        if (threadId === undefined || this.currentStage(threadId)?.item.id !== item.id ||
+          this.store.getQuotaWait(threadId) !== undefined) continue;
         const minutes = Math.round(waited / 60_000);
         this.store.saveItem({ ...item, waitingNote: null, waitingSince: null });
         if (closed.length > 0) {
@@ -2243,7 +2280,7 @@ export class FactoryEngine {
         ).catch(() => undefined);
         const keeper = this.queueKeeper(projectId);
         if (keeper !== null && keeper !== threadId) {
-          await this.effects.send(keeper, `${item.key}'s ${stageId} stage had been waiting ${minutes} minutes on "${item.waitingNote}" with nothing running, so the factory nudged it to check and carry on.`).catch(() => undefined);
+          await this.effects.send(keeper, `${item.key}'s ${stageId} stage had been waiting ${minutes} minutes on "${item.waitingNote}" with nothing running, so the factory nudged it to check and carry on. Current stage thread: @thread:${threadId}.`).catch(() => undefined);
         }
         report.push(`${item.key}: nudged after waiting ${minutes} min on "${item.waitingNote}"`);
       }
@@ -2674,9 +2711,10 @@ export class FactoryEngine {
     });
   }
 
-  answerRoute(entryId: string): Promise<{ threadId: string; context: string }> {
+  answerRoute(entryId: string, includeAnswered = false): Promise<{ threadId: string; context: string }> {
     return this.exclusive(async () => {
-      const entry = this.requireOpenEntry(entryId);
+      const stored = includeAnswered ? this.store.getInbox(entryId) : null;
+      const entry = stored?.status === "answered" ? stored : this.requireOpenEntry(entryId);
       const route = await this.routeOf(entry);
       return { threadId: route.threadId, context: route.context };
     });
@@ -2728,7 +2766,7 @@ export class FactoryEngine {
    * inbox has already sent their words from the thread's composer, so the
    * factory sends nothing itself.
    */
-  answer(entryId: string, answer: string, attachments: readonly Attachment[] = [], delivered = false): Promise<InboxEntry> {
+  answer(entryId: string, answer: string, attachments: readonly Attachment[] = [], delivered = false, replyContext = ""): Promise<InboxEntry> {
     return this.exclusive(async () => {
       // Their message from the composer can reach the thread first, and that
       // already closed the entry as answered there: by their typing in the
@@ -2749,7 +2787,7 @@ export class FactoryEngine {
       const text = answer.trim() || (attachments.length > 0 ? "See the attached." : "");
       if (text === "") throw new FactoryError("An answer cannot be empty.");
       const route = await this.routeOf(entry);
-      if (!delivered) await this.effects.send(route.threadId, route.message(text), undefined, attachments);
+      if (!delivered) await this.effects.send(route.threadId, [route.message(text), replyContext].filter(Boolean).join("\n\n"), undefined, attachments);
       const sent = this.store.saveInbox({ ...entry, status: "answered", answer: text, resolvedAt: Date.now() });
       if (entry.kind === "check") {
         this.effects.later(0, () => void this.warnIfWrongServer(entry, route.threadId));
@@ -3619,6 +3657,14 @@ export class FactoryEngine {
     });
   }
 
+  deliverDiscussion(projectId: string, agentId: string, send: (threadId: string) => Promise<void>): Promise<void> {
+    return this.exclusive(async () => {
+      let state = this.store.getAgent(projectId, agentId);
+      if (state.threadId === null) state = await this.spawnAgent(projectId, agentId, "");
+      await send(state.threadId!);
+    });
+  }
+
   /** Called when any agent thread goes idle; finishes a pending rotation. */
   /**
    * Blinded assessment for a builder or reviewer: bb refuses
@@ -3825,11 +3871,15 @@ Assessment ${assessment.threadId} for ${assessment.source}.`,
     const configuredRole = maybeActive(config.roles[agent.role]);
     if (configuredRole === undefined) throw new FactoryError(`Role "${agent.role}" is not defined.`);
     const role = this.available(projectId, configuredRole);
-    const prompt = [
+    const prompt = agent.skill === "factory-adviser" ? [
+      preface,
+      `You are ${agent.label}, a standing adviser for this project. Use the factory-adviser skill. Your memory is ${agent.memoryPath}. Wait for a specific research or design request before starting work.`,
+    ].filter(Boolean).join("\n\n") : [
       preface,
       `You are the ${agent.label} for this project: a standing role, not a one-off task. Use the \`${agent.skill}\` skill now; it is your charter.`,
       `Your rolling memory is ${agent.memoryPath}. Read it first if it exists; create it if it does not. Keep it current as you work: it is the only thing that survives when this thread is replaced.`,
       await this.memoryLengthNote(projectId, agent.memoryPath),
+      "Send your full answer to the founder’s discussion with factory_reply_to_discussion and the supplied delivery ID. Use an Inbox item's ID for an answer that needs a discussion. If posting fails, tell them in the current turn. Keep internal agent messages private.",
       `Ask the founder only with factory_ask_founder, never with your own interactive question or approval prompt: that blocks this thread and every message sent to you until they answer (the Architect's queue held sixteen messages behind one such question on 23 November 2026). Never ask them a question in a chat reply either: with many threads open they lose them (30 November 2026).`,
       `You run in the project's main checkout, which every standing agent shares and reads its instructions from. Never switch its branch, commit on it, or leave it dirty. Make any change in your own git worktree (\`git worktree add <path> -b <branch> origin/main\`), and remove the worktree once the change has merged.`,
       // "Wait" left a rotated Architect idle with urgent work in its handoff.

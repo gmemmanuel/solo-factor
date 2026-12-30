@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { z } from "zod";
-import { buildPerformance, parseFixes, parseQaSpend, performanceSchema, usageScanSchema, type UsageScan } from "./src/factory/performance.js";
+import { buildPerformance, parseFixes, parseQaDetails, parseQaSpend, performanceSchema, usageScanSchema, type UsageScan } from "./src/factory/performance.js";
 import { CLI_COMMANDS, formatStatus, runCli } from "./src/factory/cli.js";
 import { DEFAULT_CONFIG } from "./src/factory/defaults.js";
 import {
@@ -33,6 +33,7 @@ import {
   itemSchema,
   prFromReport,
 } from "./src/factory/model.js";
+import { Conversations, CONVERSATIONS_CHANGED, conversationRpc, replyToDiscussion, startDiscussion } from "./src/factory/conversations.js";
 import { servedModels } from "./src/factory/servedModels.js";
 import { DroidLogin } from "./src/factory/droidLogin.js";
 import { dockerQuitHold, lookAtTestDb, onlyTestDatabases, parseEtime, readMachine, TEST_DB_CONNECTIONS_SQL, testDbUnused, type MachineReading, type TestDbIdle } from "./src/factory/machine.js";
@@ -128,6 +129,7 @@ const catalogSchema = z.object({
 });
 
 export const rpcContract = defineRpcContract({
+  ...conversationRpc,
   state: {
     input: z.object({ projectId: z.string().nullable() }),
     output: stateSchema,
@@ -165,7 +167,7 @@ export const rpcContract = defineRpcContract({
     input: entryRef.extend({ answer: z.string().trim().max(8000), attachments: z.array(attachmentSchema).max(10).optional(), delivered: z.boolean().optional() }),
     output: inboxSchema,
   },
-  answerRoute: { input: entryRef, output: z.object({ threadId: z.string(), provider: z.string(), mentionId: z.string() }) },
+  answerRoute: { input: entryRef.extend({ answer: z.string().trim().max(8000).optional(), attachments: z.array(attachmentSchema).max(10).optional() }), output: z.object({ threadId: z.string(), provider: z.string(), mentionId: z.string() }) },
   /** A shipped ticket's cost line from the project's ticket cost command, or null. */
   ticketCost: { input: itemRef, output: z.object({ text: z.string().nullable() }) },
   /** The Performance page's data. The first read of the agents' logs takes minutes: `reading` until it is done. */
@@ -201,6 +203,7 @@ export const rpcContract = defineRpcContract({
   machine: {
     input: z.object({}),
     output: z.object({
+      cpu: z.object({ busyPercent: z.number().nullable(), processes: z.array(z.object({ name: z.string(), percent: z.number() })) }),
       memory: z.object({ freePercent: z.number().nullable(), totalGb: z.number(), swapUsedGb: z.number().nullable(), swapTotalGb: z.number().nullable() }),
       disk: z.object({ freeGb: z.number().nullable(), totalGb: z.number().nullable() }),
       items: z.record(z.string(), z.number()),
@@ -324,6 +327,52 @@ function messageOf(error: unknown): string {
 
 export default async function plugin(bb: BbPluginApi) {
   const store = FactoryStore.open(bb);
+  const conversations = Conversations.open(bb);
+  const changedConversation = () => bb.realtime.publish(CONVERSATIONS_CHANGED, null);
+  const inboxReplyContext = (entryId: string) =>
+    `If you respond to the founder, post the full answer with factory_reply_to_discussion and deliveryId ${entryId}. The reply opens the Inbox follow-up if needed. If the tool is unavailable, use bb solo-factor reply-to-discussion ${entryId} --file <reply-file>. If posting fails, tell them in this turn.`;
+  const mirrorInboxAnswer = (entry: z.infer<typeof inboxSchema>, answer: string, attachments: readonly Attachment[] = []) => {
+    const isChoice = entry.options.some((option, index) =>
+      answer === option || answer === `${String.fromCharCode(65 + index)}. ${option}`);
+    if ((answer || attachments.length) && (!isChoice || attachments.length)) conversations.openInboxFollowup(entry);
+    if (conversations.recordInboxAnswer(entry.id, answer || (attachments.length ? "See the attached." : ""), attachments)) changedConversation();
+  };
+  const matchStandingDiscussionHost = (projectId: string, threadId: string, topicId: string) => {
+    if (![...FYI_ROLES].some((role) => store.getAgent(projectId, role).threadId === threadId)) {
+      throw new FactoryError("Only this project’s Architect or Mechanic can use a discussion topic ID.");
+    }
+    conversations.matchHost(projectId, threadId, topicId);
+    return topicId;
+  };
+  const postDiscussionReply = async (projectId: string, threadId: string, input: z.infer<typeof replyToDiscussion>) => {
+    if (input.topicId) {
+      matchStandingDiscussionHost(projectId, threadId, input.topicId);
+      const result = conversations.postAsHost(projectId, threadId, input.topicId, input.text, input.title);
+      changedConversation();
+      return result;
+    }
+    const { deliveryId, text, title } = input;
+    if (!deliveryId) throw new FactoryError("Give a delivery ID or a topic ID.");
+    if (deliveryId.startsWith("inb_")) {
+      const entry = store.getInbox(deliveryId);
+      if (!entry || entry.projectId !== projectId) throw new FactoryError("This Inbox answer was not sent to this agent.");
+      try {
+        conversations.matchDelivery(projectId, threadId, entry.id);
+      } catch {
+        if (entry.status !== "answered" || (await engine.answerRoute(entry.id, true)).threadId !== threadId) {
+          throw new FactoryError("This Inbox answer was not sent to this agent.");
+        }
+        const { topicId } = conversations.openInboxFollowup(entry);
+        conversations.queueInbox(topicId, entry.id, threadId, entry.from);
+      }
+    }
+    const result = conversations.reply(projectId, threadId, { deliveryId, text, title });
+    changedConversation();
+    return result;
+  };
+  const discussionRecipients = (projectId: string) => Object.entries(store.getConfig(projectId).agents)
+    .filter(([id]) => id !== "deployer" && id !== "integrator")
+    .map(([id, agent]) => ({ id, name: agent.label }));
 
   async function localHostId(): Promise<string> {
     const { primaryHostId } = await bb.sdk.system.config();
@@ -405,7 +454,7 @@ export default async function plugin(bb: BbPluginApi) {
         ...(role.providerId === "" ? {} : { providerId: role.providerId }),
         ...(role.model === "" ? {} : { model: role.model }),
         ...(role.reasoningLevel === "" ? {} : { reasoningLevel: role.reasoningLevel }),
-        ...(store.getConfig(request.projectId).fullAccess ? { permissionMode: "full" as const } : role.permissionMode === "" ? {} : { permissionMode: role.permissionMode }),
+        ...(request.binding.kind === "agent" && store.getConfig(request.projectId).agents[request.binding.agentId]?.skill === "factory-adviser" ? { permissionMode: "accept-edits" as const } : store.getConfig(request.projectId).fullAccess ? { permissionMode: "full" as const } : role.permissionMode === "" ? {} : { permissionMode: role.permissionMode }),
       });
       if (request.target.type === "main-checkout") void nameWorkspace(thread.id, "Agents", false);
       return { threadId: thread.id, environmentId: thread.environmentId };
@@ -1143,7 +1192,14 @@ export default async function plugin(bb: BbPluginApi) {
         const replies = repliedEntries(context.input.blocks);
         const text = context.input.text;
         setTimeout(() => {
-          for (const entryId of replies) guard("banner reply", () => engine.answer(entryId, text.trim() || "See the attached.", [], true).then(() => undefined));
+          for (const entryId of replies) guard("banner reply", async () => {
+            const attachments = context.input.blocks.flatMap((block) => {
+              const result = attachmentSchema.safeParse(block);
+              return result.success ? [result.data] : [];
+            });
+            const entry = await engine.answer(entryId, text.trim() || "See the attached.", attachments, true);
+            mirrorInboxAnswer(entry, text.trim(), attachments);
+          });
           if (replies.size === 0) guard("founder message", () => engine.onFounderMessage(threadId));
         }, 0);
       }
@@ -1352,14 +1408,24 @@ const toolResult = async (work: () => Promise<string>) => {
         .describe("todo and test only: the test account and password, such as '1006@t.qa / pw' (email at most 20 characters)."),
       steps: z.array(z.string().min(1).max(300)).max(12).optional().describe("todo and test only: what to do, one action per step, and what they should see."),
       files: z.array(z.string().min(1).max(500)).max(6).optional().describe("Absolute paths of mockups, prototypes or other files they should open. Each becomes a link they can tap, on their phone too. Never write a file path in the text instead."),
+      discussionTopicId: z.string().min(1).max(120).optional().describe("Link to an existing discussion hosted by your Architect or Mechanic thread. Use this or discussionDeliveryId."),
+      discussionDeliveryId: z.string().max(120).optional().describe("When this action comes from a founder discussion, use that request's delivery ID to link the action to its discussion."),
       urgent: z
         .boolean()
         .optional()
         .describe("Also ping them in Slack. Only when users are hurt now, or soon, and only they can act: a key or account to renew, credit to top up, a rollback to approve. Never for routine decisions, tests or anything that can wait for their next look at the inbox."),
     }),
-    execute: ({ urgent, ...input }, { threadId }) =>
+    execute: ({ urgent, discussionDeliveryId, discussionTopicId, ...input }, { threadId, projectId }) =>
       toolResult(async () => {
+        if (discussionTopicId && discussionDeliveryId) throw new FactoryError("Use either a discussion topic ID or a delivery ID.");
+        const topicId = discussionTopicId
+          ? matchStandingDiscussionHost(projectId, threadId, discussionTopicId)
+          : discussionDeliveryId ? conversations.matchDelivery(projectId, threadId, discussionDeliveryId) : null;
         const entry = await engine.ask(threadId, input);
+        if (topicId && entry.id) {
+          conversations.linkInbox(entry.id, topicId, entry.from, entry.question);
+          changedConversation();
+        }
         if (entry.id === "") return "Sent to this ticket's issue owner, who will either answer you or take it to the founder. The reply arrives in this thread. End your turn now.";
         const pinged = urgent === true ? ` ${await pingSlack(`Urgent from the Factory: ${input.question}${input.context ? `\n${input.context}` : ""}\nIt is in your Factory inbox.`)}` : "";
         return `Asked (${entry.id}).${pinged} The founder's answer will arrive in the thread it concerns. If you are a standing agent and it gets settled in conversation instead, close it with factory_close_ask. End your turn now.`;
@@ -1464,6 +1530,37 @@ const toolResult = async (work: () => Promise<string>) => {
         const item = await engine.followUp(threadId, input);
         return `${item.key} has taken over this workspace and its builder has started. You are its issue owner.`;
       }),
+  });
+
+  bb.agents.registerTool({
+    name: "factory_reply_to_discussion",
+    description: "Post your answer in the founder's discussion. Use the delivery ID in the discussion prompt. To post an update in a discussion your Architect or Mechanic thread hosts, pass its topic ID instead. Suggest a short title for a new discussion. Post a full answer here before ending the turn.",
+    parameters: replyToDiscussion,
+    execute: (input, { threadId, projectId }) => toolResult(async () => postDiscussionReply(projectId, threadId, input)),
+  });
+
+  const startFounderDiscussion = async (projectId: string, threadId: string, input: z.infer<typeof startDiscussion>) => {
+    const role = [...FYI_ROLES].find((agentId) => store.getAgent(projectId, agentId).threadId === threadId);
+    if (!role) throw new FactoryError("Only this project’s Architect or Mechanic can start a discussion.");
+    const hostId = input.threadId ?? threadId;
+    const host = await bb.sdk.threads.get({ threadId: hostId });
+    if (host.projectId !== projectId || host.archivedAt != null) throw new FactoryError("Choose an open thread from this project.");
+    const channels = conversations.list(projectId).channels;
+    const channel = channels.find(({ id, name }) => id === input.channelId || name.toLowerCase() === input.channelId.toLowerCase()) ??
+      (input.newChannel ? conversations.createChannel(projectId, input.channelId.slice(0, 100)) : undefined);
+    if (!channel) throw new FactoryError("Channel not found. Set newChannel to create it.");
+    const label = store.getConfig(projectId).agents[role]?.label ?? "Factory";
+    const author = hostId === threadId ? label : host.title?.trim().slice(0, 100) || label;
+    const { topicId, created } = conversations.start(projectId, hostId, author, { ...input, channelId: channel.id });
+    if (!created) return `Discussion already exists. Nothing was posted. Topic ID ${topicId}.`;
+    changedConversation();
+    return `Discussion ready in Conversations. Topic ID ${topicId}.`;
+  };
+  bb.agents.registerTool({
+    name: "factory_start_discussion",
+    description: "Start a founder-facing discussion. Use a channel ID or name, and set newChannel to create it if needed. Replies go to the calling thread or the same-project thread you name. Repeating the channel, host and title returns the existing topic ID without posting. Use factory_reply_to_discussion with the topic ID for later updates.",
+    parameters: startDiscussion,
+    execute: (input, { threadId, projectId }) => toolResult(() => startFounderDiscussion(projectId, threadId, input)),
   });
 
   bb.agents.registerTool({
@@ -1647,7 +1744,7 @@ const toolResult = async (work: () => Promise<string>) => {
       // Any stage thread may turn out to own its ticket; the engine refuses
       // the note from one that does not.
       return {
-        tools: ["factory_stage_done", "factory_wait", "factory_background", "factory_ask_founder", "factory_ask_owner", "factory_message", "factory_ticket_note", "factory_follow_up", "factory_check_images", "factory_assess", ...ticketTools],
+        tools: ["factory_reply_to_discussion", "factory_stage_done", "factory_wait", "factory_background", "factory_ask_founder", "factory_ask_owner", "factory_message", "factory_ticket_note", "factory_follow_up", "factory_check_images", "factory_assess", ...ticketTools],
         skills: ["solo-factor", "factory-issue-owner", ...PROCESS_SKILLS],
       };
     }
@@ -1658,17 +1755,18 @@ const toolResult = async (work: () => Promise<string>) => {
         typeof binding.agentId === "string" && typeof binding.projectId === "string"
           ? store.getConfig(binding.projectId).agents[binding.agentId]
           : undefined;
+      if (agent?.skill === "factory-adviser") return { tools: ["factory_reply_to_discussion", "factory_message", ...(ticketTools.length ? ["factory_ticket_read"] : [])], skills: ["factory-adviser"] };
       const charter = agent !== undefined && SKILLS.has(agent.skill) ? [agent.skill] : [];
       const fyi = agent !== undefined && FYI_ROLES.has(agent.role) ? ["factory_tell_founder"] : [];
       return {
-        tools: ["factory_ask_founder", "factory_close_ask", ...fyi, "factory_message", "factory_enqueue", "factory_status", ...ticketTools],
+        tools: ["factory_reply_to_discussion", "factory_ask_founder", "factory_close_ask", ...fyi, ...(fyi.length ? ["factory_start_discussion"] : []), "factory_message", "factory_enqueue", "factory_status", ...ticketTools],
         skills: ["solo-factor", ...charter, ONBOARDING_SKILL, SEQUENCE_SKILL, ...PROCESS_SKILLS],
       };
     }
     // Any other thread in a project with a factory (a side thread they start,
     // Experiments & Research) can reach the standing agents.
     if (store.hasConfig(context.project.id)) {
-      return { tools: ["factory_message", "factory_status", ...(ticketTools.length > 0 ? ["factory_ticket_read"] : [])], skills: ["factory-contacts"] };
+      return { tools: ["factory_reply_to_discussion", "factory_message", "factory_status", ...(ticketTools.length > 0 ? ["factory_ticket_read"] : [])], skills: ["factory-contacts"] };
     }
     return { tools: [], skills: [] };
   });
@@ -1679,7 +1777,7 @@ const toolResult = async (work: () => Promise<string>) => {
     name: "solo-factor",
     summary: "Run tickets through the factory pipeline: lanes, stages, founder inbox, standing agents",
     commands: CLI_COMMANDS,
-    run: (argv, ctx) => runCli(argv, ctx, store, engine, storeScreenshot, tickets),
+    run: (argv, ctx) => runCli(argv, ctx, store, engine, storeScreenshot, tickets, postDiscussionReply, startFounderDiscussion),
   });
 
   // ------------------------------------------------------------ inbound hook
@@ -1722,9 +1820,112 @@ const toolResult = async (work: () => Promise<string>) => {
 
   // ----------------------------------------------------------------------- RPC
 
-  let machineCache: { at: number; value: { memory: MachineReading["memory"]; disk: MachineReading["disk"]; items: Record<string, number> } } | null = null;
+  let machineCache: { at: number; value: { cpu: MachineReading["cpu"]; memory: MachineReading["memory"]; disk: MachineReading["disk"]; items: Record<string, number> } } | null = null;
 
   bb.rpc.register(rpcContract, {
+    async conversations({ projectId }) {
+      return { ...conversations.list(projectId), agents: discussionRecipients(projectId) };
+    },
+    async inboxDiscussion({ entryId }) {
+      return conversations.inboxDiscussion(entryId);
+    },
+    async openInboxFollowup({ entryId }) {
+      const entry = store.getInbox(entryId);
+      if (!entry) throw new FactoryError("Inbox item not found.");
+      const link = conversations.openInboxFollowup(entry);
+      changedConversation();
+      return link;
+    },
+    async createChannel({ projectId, name }) {
+      const result = conversations.createChannel(projectId, name);
+      changedConversation();
+      return result;
+    },
+    async moveChannelBefore({ projectId, channelId, beforeId }) {
+      const moved = conversations.moveChannelBefore(projectId, channelId, beforeId);
+      if (moved) changedConversation();
+      return moved;
+    },
+    async moveChannel({ projectId, channelId, direction }) {
+      const moved = conversations.moveChannel(projectId, channelId, direction);
+      if (moved) changedConversation();
+      return moved;
+    },
+    async discussion({ projectId, topicId }) {
+      const discussion = conversations.discussion(projectId, topicId);
+      const inferred = discussionRecipients(projectId)
+        .filter(agent => discussion.deliveries.some(delivery => delivery.agent === agent.name))
+        .map(agent => agent.id);
+      return { ...discussion, recipients: discussion.recipients ?? (inferred.length ? inferred : null) };
+    },
+    async markDiscussionRead({ projectId, topicId, postId }) {
+      const result = conversations.markRead(projectId, topicId, postId);
+      changedConversation();
+      return result;
+    },
+    async renameDiscussion({ projectId, topicId, title }) {
+      const result = conversations.rename(projectId, topicId, title);
+      changedConversation();
+      return result;
+    },
+    async sendDiscussion({ projectId, channelId, topicId, title, text, agents, attachments = [], mode = "steer" }) {
+      const previous = topicId === null ? null : conversations.discussion(projectId,topicId);
+      const eligible = discussionRecipients(projectId);
+      const host = topicId !== null && agents === undefined ? conversations.host(topicId) : undefined;
+      const inherited = previous?.recipients ?? eligible.filter(agent => previous?.deliveries.some(delivery => delivery.agent === agent.name)).map(agent => agent.id);
+      const selected = host ? [] : agents ?? inherited.filter(id => eligible.some(agent => agent.id === id));
+      const sourceEntryId = topicId === null ? undefined : conversations.inboxEntryForTopic(topicId);
+      const sourceEntry = sourceEntryId === undefined ? null : store.getInbox(sourceEntryId);
+      const sourceThread = !host && agents === undefined && previous?.recipients == null && selected.length === 0 && sourceEntry?.projectId === projectId
+        ? (sourceEntry.status === "open" ? (await engine.answerRoute(sourceEntry.id)).threadId : sourceEntry.threadId)
+        : null;
+      const available = new Map(eligible.map(agent => [agent.id, agent]));
+      const sourceAgentId = sourceThread && sourceEntry
+        ? store.getBinding(sourceThread)?.agentId ??
+          Object.entries(store.getConfig(projectId).agents).find(([, agent]) => agent.label === sourceEntry.from)?.[0]
+        : undefined;
+      const defaultAgent = sourceAgentId === "deployer" || sourceAgentId === "integrator" ? "architect" : sourceAgentId;
+      const recipientIds = defaultAgent && available.has(defaultAgent) ? [defaultAgent] : selected;
+      const recipients = [...new Set(recipientIds)].map((id) => {
+        const agent = available.get(id);
+        if (!agent) throw new FactoryError("One of the recipients is no longer available.");
+        return { id, label: agent.name };
+      });
+      const id = conversations.founderPost(projectId, channelId, topicId, text, attachments, agents === undefined && recipientIds.length === 0 ? undefined : recipientIds, title);
+      const discussion = conversations.discussion(projectId, id);
+      const channel = conversations.list(projectId).channels.find((entry) => entry.id === channelId)!;
+      const recent = JSON.stringify(discussion.posts.slice(-16,-1).map(({ author, text }) => ({ author, text: text.slice(0,4000) })));
+      const destinations = recipients.map(agent => ({
+        label: agent.label,
+        send: (deliver: (threadId: string) => Promise<void>) => engine.deliverDiscussion(projectId, agent.id, deliver),
+      }));
+      if (host) destinations.push({ label: host.agent, send: deliver => deliver(host.threadId) });
+      if (sourceEntry && sourceThread && recipients.length === 0) destinations.push({ label: sourceEntry.from, send: deliver => deliver(sourceThread) });
+      for (const agent of destinations) {
+        const deliveryId = randomUUID();
+        try {
+          await agent.send(async (threadId) => {
+            conversations.queue(id, deliveryId, threadId, agent.label);
+            await bb.sdk.threads.send({
+              threadId,
+              mode: mode === "queue" ? "queue-if-active" : "steer-if-active",
+              input: [{ type: "text", mentions: [], text: [
+                `The founder addressed you in ${channel.name} / ${discussion.title ?? "a new discussion"}.`,
+                `Reply using factory_reply_to_discussion with deliveryId ${deliveryId} and your full answer. If the tool is unavailable, use bb solo-factor reply-to-discussion ${deliveryId} --file <reply-file> --title <title> from this thread. For a new discussion, include a short descriptive title. Keep internal agent exchanges in your side threads. Use the Inbox only for real decisions or things the founder must do. When asking in the Inbox about this discussion, set discussionDeliveryId to the same ID.`,
+                ...(sourceEntry ? ["This is a follow-up question about an Inbox action, not a decision or completion of that action. Reply in the discussion."] : []),
+                `Recent discussion messages (JSON): ${recent}`,
+                `The founder's message:\n${text}`,
+              ].join("\n\n") }, ...attachments],
+            });
+          });
+        } catch (error) {
+          conversations.queueFailure(id, deliveryId, agent.label);
+          bb.log.warn(`Discussion delivery failed: ${messageOf(error)}`);
+        }
+      }
+      changedConversation();
+      return { topicId: id };
+    },
     async state({ projectId }) {
       await engine.reconcileInteractions().catch(() => undefined);
       const projects = (await bb.sdk.projects.list()).map((project) => ({
@@ -1820,10 +2021,27 @@ const toolResult = async (work: () => Promise<string>) => {
     reorderBefore: ({ itemId, beforeId }) => engine.reorderBefore(itemId, beforeId),
     cancel: ({ itemId }) => engine.cancel(itemId),
     archiveDone: ({ itemId }) => engine.archiveDone(itemId),
-    answer: ({ entryId, answer, attachments, delivered }) => engine.answer(entryId, answer, attachments, delivered === true),
-    answerRoute: async ({ entryId }) => {
+    async answer({ entryId, answer, attachments, delivered }) {
+      const existing = store.getInbox(entryId);
+      if (existing?.status === "open" && delivered !== true) {
+        const route = await engine.answerRoute(entryId);
+        mirrorInboxAnswer(existing, answer, attachments);
+        const link = conversations.inboxDiscussion(entryId);
+        if (link) conversations.queueInbox(link.topicId, entryId, route.threadId, existing.from);
+      }
+      const entry = await engine.answer(entryId, answer, attachments, delivered === true, inboxReplyContext(entryId));
+      mirrorInboxAnswer(entry, answer, attachments);
+      return entry;
+    },
+    answerRoute: async ({ entryId, answer, attachments }) => {
       const route = await engine.answerRoute(entryId);
-      answerContexts.set(entryId, route.context);
+      const entry = store.getInbox(entryId);
+      if (entry && (answer !== undefined || attachments?.length)) {
+        mirrorInboxAnswer(entry, answer ?? "", attachments);
+        const link = conversations.inboxDiscussion(entryId);
+        if (link) conversations.queueInbox(link.topicId, entryId, route.threadId, entry.from);
+      }
+      answerContexts.set(entryId, `${route.context}\n\n${inboxReplyContext(entryId)}`);
       return { threadId: route.threadId, provider: ANSWER_MENTION, mentionId: entryId };
     },
     tickets: async ({ projectId, closed }) => {
@@ -1988,35 +2206,44 @@ const toolResult = async (work: () => Promise<string>) => {
       const problems: string[] = [];
       if (scan.failed.length > 0) problems.push(`${scan.failed.length} agent ${scan.failed.length === 1 ? "log" : "logs"} could not be read, so tokens are a little low.`);
       const bindings = store.projectBindings(projectId);
-      const agentSessions = new Set<string>();
+      const agentSessions = new Map<string, string>();
       await Promise.all(
-        bindings.filter((binding) => binding.agentId !== null).map(async ({ threadId }) => {
+        bindings.map(async ({ threadId, agentId }) => {
+          if (agentId === null) return;
           const events = await bb.sdk.threads.events.list({ threadId, types: ["thread/identity"], order: "desc", limit: "100" }).catch(() => []);
-          for (const event of events) if (event.type === "thread/identity") agentSessions.add(event.data.providerThreadId);
+          for (const event of events) if (event.type === "thread/identity") agentSessions.set(event.data.providerThreadId, agentId);
         }),
       );
       const listed = async <T>(command: string, parse: (output: string) => T, what: string): Promise<T | null> => {
         if (command.trim() === "" || folder === "") return null;
         return new Promise((resolve) => {
-          execFile("/bin/sh", ["-c", command], { cwd: folder, timeout: 30_000, maxBuffer: 1 << 20 }, (error, stdout) => {
+          execFile("/bin/sh", ["-c", command], { cwd: folder, timeout: 30_000, maxBuffer: 1 << 22, env: { ...process.env, FACTORY_QA_SPEND_DETAILS: "1" } }, (error, stdout) => {
             if (error !== null) problems.push(`${what} could not be read.`);
             resolve(error === null ? parse(String(stdout)) : null);
           });
         });
       };
-      const [fixes, qa] = await Promise.all([
+      const [fixes, qaOutput] = await Promise.all([
         listed(config.fixesCommand, parseFixes, "The list of user fixes"),
-        listed(config.qaSpendCommand, parseQaSpend, "Dev QA spend"),
+        listed(config.qaSpendCommand, (output) => output, "Dev QA spend"),
       ]);
+      let qaDetails = null;
+      if (qaOutput !== null) {
+        try { qaDetails = parseQaDetails(qaOutput); }
+        catch { problems.push("Dev QA attribution could not be read."); }
+      }
       const page = buildPerformance({
         scan,
         projectFolder: basename(folder),
         keyPrefix: config.ticketKeyPrefix.trim(),
         agentSessions,
+        agentOfThread: new Map(bindings.flatMap(({ threadId, agentId }) => agentId === null ? [] : [[threadId, agentId] as const])),
+        agentLabels: new Map(Object.entries(config.agents).map(([key, agent]) => [key, agent.label])),
+        qaDetails,
         ticketOfThread: new Map(bindings.flatMap(({ threadId, key }) => (key === null ? [] : [[threadId, key] as const]))),
         tickets: tickets.enabled(projectId) ? tickets.forProject(projectId).list().tickets.map(({ key, title, type, status, closed, pr }) => ({ key, title, type, status, closed: closed ?? null, pr: pr ?? null })) : [],
         fixes,
-        qa,
+        qa: qaOutput === null ? null : parseQaSpend(qaOutput),
         problems,
         now: new Date(),
       });
@@ -2052,7 +2279,7 @@ const toolResult = async (work: () => Promise<string>) => {
       const reading = await readMachine([...new Set(paths.values())]);
       const items: Record<string, number> = {};
       for (const [itemId, path] of paths) items[itemId] = reading.checkouts[path] ?? 0;
-      const value = { memory: reading.memory, disk: reading.disk, items };
+      const value = { cpu: reading.cpu, memory: reading.memory, disk: reading.disk, items };
       machineCache = { at: Date.now(), value };
       return value;
     },

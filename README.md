@@ -55,8 +55,8 @@ Everything here exists because something went wrong without it.
 - **What is stuck.** A watch command, run every minute, tells the Mechanic
   about a stall nobody is looking at. When the factory has room and nothing
   planned to fill it, the Architect hears so.
-- **A machine you can still use.** A meter at the top of bb shows free memory
-  and disk. Below the memory floor the factory pauses the least important
+- **A machine you can still use.** A meter at the top of bb shows CPU load, free
+  memory and disk. Below the memory floor the factory pauses the least important
   running stage and resumes it in the same thread when memory frees. A ticket
   you are working with yourself is never paused. You can also pause, hold or
   pin a ticket, or cap a lane, by hand.
@@ -80,6 +80,11 @@ Everything here exists because something went wrong without it.
   to the thread that asked. Stalls and failures land there too. Mockups open
   from the entry, on a phone as well, and an urgent ask can also ping you in
   Slack if you save a webhook link.
+- **Conversations.** Channels of titled discussions with your standing
+  agents, separate from decisions. Start with a message, choose who answers,
+  attach files, and read every reply in one place, on a phone as well. A
+  discussion outlives the agent's thread. A written answer in the Inbox
+  carries on here, and the Architect or Mechanic can open a topic with you.
 - **An owner per ticket.** The agent that reviewed a ticket's plan fields
   its builder's questions and your feedback until it ships, so technical
   questions stop reaching you.
@@ -97,7 +102,8 @@ Everything here exists because something went wrong without it.
   | **Observer** | Reads what real users did each day, plus errors and feedback, and hands findings to the Architect. |
   | **Deployer** | Releases when you ask, by your runbook. Never on its own. |
   | **Integrator** | Keeps dependencies and tooling current. |
-  | **Cleaner** | Keeps the machine the factory runs on healthy. |
+  | **Compute Wizard** | Keeps the machine the factory runs on responsive and healthy. |
+  | **Adviser** | Researches, thinks through strategy and makes mockups when you ask. Never starts work on its own. |
 
 - **Process skills you can read and change.** How to plan, review a plan,
   build, review code, ship, schedule and diagnose a bug are plain markdown
@@ -118,6 +124,8 @@ The real pages, with the same sample project:
 | Inbox: one decision, one thing to try | Board: what runs, what waits, what merged |
 |---|---|
 | ![The Inbox page: a decision from the Architect and a ticket waiting for the founder to try, with its before and after image and an Approve and ship button.](docs/assets/screen-inbox.png) | ![The Board page: three lanes, a ticket waiting for the founder, queued tickets that say what they wait on, and a finished ticket with a What changed button.](docs/assets/screen-board.png) |
+
+![The Conversations page: channels on the left, the topics of one channel, and an open discussion where the Architect recommends an approach and answers a question.](docs/assets/screen-conversations.png)
 
 ![The Backlog page: tickets not yet scheduled, in columns by category (ideas, product backlog, bugs and tech debt) and rows by priority, with a New ticket button.](docs/assets/screen-backlog.png)
 
@@ -153,8 +161,8 @@ npm install
 bb plugin install .
 ```
 
-Pages appear in bb's navigation rail: **Inbox**, **Board**, **Backlog**, **Done**,
-**Performance** and **Agents**. Pick your project.
+Pages appear in bb's navigation rail: **Inbox**, **Conversations**, **Board**,
+**Backlog**, **Done**, **Performance** and **Agents**. Pick your project.
 
 **2. Start the Mechanic.** Agents → Mechanic → Start (or
 `bb solo-factor agent start mechanic`). Tell it:
@@ -241,8 +249,8 @@ them into your project; they are yours to change.
 ## For agents and scripts
 
 Factory threads get native tools (`factory_stage_done`, `factory_ask_founder`,
-`factory_ask_owner`, `factory_message`, and for standing agents
-`factory_enqueue` and `factory_status`). Everything is also on the command
+`factory_ask_owner`, `factory_message`, `factory_reply_to_discussion`, and for
+standing agents `factory_enqueue` and `factory_status`). Everything is also on the command
 line:
 
 ```sh
